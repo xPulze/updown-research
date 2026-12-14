@@ -25,7 +25,7 @@ import psycopg2
 import requests
 
 DSN = dict(host="localhost", dbname="updown", user="updown",
-           password=os.getenv("DB_PASSWORD", ""))
+           password=os.environ.get("DB_PASSWORD"))
 ASSETS = {"BTC": ("btc-updown-5m", "btc/usd"), "ETH": ("eth-updown-5m", "eth/usd")}
 REF_MAX_AGE_S = 15      # a reference tick older than this is stored as NULL
 WINDOW_S = 300

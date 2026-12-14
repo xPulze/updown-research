@@ -18,12 +18,12 @@ def response(metadata):
 
 
 def test_official_open_differs_from_raw_reconstruction(monkeypatch):
-    get = Mock(return_value=response({'priceToBeat': 82952.67554140369,
-                                     'finalPrice': 82949.3668662837}))
+    get = Mock(return_value=response({'priceToBeat': 82952.68,
+                                     'finalPrice': 82949.37}))
     monkeypatch.setattr(pm.requests, 'get', get)
     monkeypatch.setattr(pm, 'chainlink_price_at', lambda *a: pytest.fail('raw fallback'))
-    assert pm.underlying_price_at(1_791_446_100) == 82952.67554140369
-    assert pm.polymarket_window_reference(1_791_446_100)['price_settle'] == 82949.3668662837
+    assert pm.underlying_price_at(1_791_446_100) == 82952.68
+    assert pm.polymarket_window_reference(1_791_446_100)['price_settle'] == 82949.37
     assert get.call_count == 1
     assert f'btc-updown-5m-{1_791_446_100}' in get.call_args.args[0]
 

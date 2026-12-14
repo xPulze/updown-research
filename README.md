@@ -44,5 +44,5 @@ Live trading needs `POLYMARKET_PRIVATE_KEY` and `POLYMARKET_WALLET_ADDRESS` in t
 The failures also occur in the original private codebase.
 The tests were written against earlier versions of the bot's rules, and the rules kept changing until the project was retired.
 Treat the tests as documentation of intent, not as a green CI signal.
-Run them with `cd polymarket_updown && PYTHONPATH=. pytest tests`.
+Run them with `cd polymarket_updown && DB_URL=sqlite:// PYTHONPATH=. pytest tests`.
 The Binance monitor has no test suite. It was only smoke-tested (it imports cleanly).

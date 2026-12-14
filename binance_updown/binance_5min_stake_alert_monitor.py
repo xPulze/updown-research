@@ -78,8 +78,8 @@ def ist_hm(dt):
 POLL_SECONDS = 2
 ADX_REFRESH_SECONDS = 20
 
-TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
+TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
 TELEGRAM_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
 
 
@@ -158,7 +158,7 @@ def tg_personalized(build_msg) -> None:
 EARLY_OFFSET_MIN = 2       # T+2 (recorded for visibility only)
 DECISION_OFFSET_MIN = 3    # T+3 (the validated decision point)
 EXPIRY_OFFSET_MIN = 5       # T+5
-ALERT_MIN_BPS = 2.0         # below this, don't even print a WEAK alert
+ALERT_MIN_BPS = 2.0
 
 # Early-exit warning (added 2026-07-05, the owner: "if the prediction is going
 # wrong... give an early exit alert so some loss can be saved"). Once a
@@ -3187,8 +3187,6 @@ def check_fade_trigger(w, w_anchor, now, price, price_T, expiry_time, ticks=None
     # already satisfied, so the tick walk stays off the hot path.
     up_exc, dn_exc, crossings = fade_path_stats(ticks or [], w_anchor, price_T, now)
     if up_exc is None:
-        # tick buffer doesn't reach the window open — cannot evaluate the
-        # gate, so do not fire (see fade_path_stats' docstring).
         w["fade_cond_ts"] = None
         return
     if up_exc > FADE_MAX_EXCURSION_BPS or dn_exc > FADE_MAX_EXCURSION_BPS:
@@ -3251,9 +3249,6 @@ def main():
     # between T+3 and T+5 — see recover_stuck_decided_windows()'s docstring.
     windows = recover_stuck_decided_windows()
     ticks_preload = preload_recent_ticks()
-    # Same for late legs left in status='FIRED' (fire -> T+5 gap): resolve
-    # past-expiry ones now, merge still-pending ones into the windows dict so
-    # they don't double-fire.
     for _anchor, _late_state in recover_stuck_late_legs().items():
         if _anchor in windows:
             windows[_anchor].update(_late_state)
@@ -3756,9 +3751,6 @@ def main():
                     w["bps_T3"] = bps_T3
 
                     if w["status"] == "DECIDED":
-                        # Already decided early at T+2 — just keep price_T3/
-                        # bps_T3 current for the dashboard/backtest record,
-                        # don't re-run the decision or re-fire an alert.
                         persist_window_decision(w_anchor, w)
                     else:
                         make_stake_decision(w, w_anchor, now, price, price_T,
@@ -3772,12 +3764,6 @@ def main():
                     w["price_T5"] = settlement_price
                     w["bps_T5"] = actual_bps
                     w["actual_dir"] = outcome
-                    # Per Binance's actual Rules text (confirmed 2026-07-03): an
-                    # exact tie resolves 50-50, not as a loss for either side —
-                    # treat outcome=="FLAT" as TIE regardless of which side was
-                    # staked, not just the no-side case. Never observed in 250+
-                    # historical windows (BTC/USDT granularity makes an exact
-                    # price match astronomically rare), but cheap to get right.
                     if outcome == "FLAT":
                         w["correct"] = "TIE"
                     elif w["side"]:

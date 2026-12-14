@@ -174,7 +174,6 @@ def inject(state):
         return state
     state['settlement_workers'] = {k: v for k, v in data.items() if k != 'provisional'}
     for row in state.get('windows', []):
-        # Never let a provisional estimate compete with a durable PM verdict.
         for key in ('provisional_outcome', 'provisional_hit', 'provisional_reference'):
             row.pop(key, None)
         if row.get('pm_outcome') in ('Up', 'Down'):
