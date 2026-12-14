@@ -6,7 +6,6 @@ only ever tries to fire EARLIER than T+3, this tests firing a SECOND,
 independent stake opportunity AFTER T+3 -- in the last stretch before expiry
 -- regardless of whether the window already staked (or was NO STAKE) at T+3.
 
-Motivation: a real trade's tick history showed a ~$17 (~3bps) move about 37s
 before expiry that the monitor never looked at, since it only decides a
 window once (T+2/dwell/T+3) and never re-checks before T+5.
 

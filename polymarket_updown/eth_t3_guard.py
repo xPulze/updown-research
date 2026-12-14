@@ -8,7 +8,6 @@ kill rule instead:
 
   1. HEALTH (every window, not just staked): every leg-0 T3 window row that
      passes the live gate's FEATURE rules (predicted-side ask in the T3 band,
-     |bps|>=4, velocity>0) is scored at $1 with the bot's own fee formula,
      whether or not we could fill it. Same ~2.6/day, but immune to queue/fill
      luck and it keeps scoring while staking is off. A lower CUSUM over that
      stream (S = max(0, S - x - K)) trips at S > H.
@@ -38,7 +37,7 @@ TABLE = "polymarket_updown_trades_eth"
 FEE = 0.07
 ASK_LO, ASK_HI = 0.35, 0.68        # == POLYMARKET_T3_ASK_FLOOR/CEIL
 MIN_BPS = 4.0
-K, H = 0.10, 6.0                   # CUSUM allowance / threshold, in $ per $1 ticket
+K, H = 0.10, 6.0
 BUDGET_USD = 5.0
 LOSS_STREAK = 6
 STATE_PATH = os.path.join(ROOT, "reports", "eth_t3_guard_state.json")

@@ -21,7 +21,6 @@ Usage: python3 scripts/binance_5min_new_logic_backtest.py [days] [--time-aware]
     binance_5min_late_trigger_backtest.py).
 
 Re-run this whenever the gate/Kelly/ladder constants change, or periodically
-to re-check the numbers as more live data accumulates past 2026-07-01 in
 binance_5min_windows itself (which would let a similar check run off real
 persisted decisions instead of a candles reconstruction).
 """

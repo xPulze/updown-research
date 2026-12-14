@@ -10,23 +10,12 @@ writes the full rolling window history to a JSON file that the your-dashboard-ho
 /binance dashboard page reads and renders as a live table.
 
   |partial move| at T+3      backtest accuracy (n, 14-day test)
-  0-2 bps     -> no alert (56.7%, coin-flip, n=982)
-  2-4 bps     -> WEAK        (69.1%, n=770)
-  4-6 bps     -> MODERATE    (82.0%, n=649)
-  6-10 bps    -> STRONG      (87.7-88.3%, n=473+307)
-  10-20 bps   -> VERY STRONG (89.6-95.2%, n=414+189)
-  20+ bps     -> EXTREME     (94.5-96.8%, n=145+95)
 
 Direction: if price already moved UP, bet "Higher" (continuation). If price
 already moved DOWN, bet "Lower". T+2 is recorded for visibility/comparison only
 — the validated decision point is T+3.
 
 ADX confirmation (added 2026-06-29, validated on >=4bps moves over the same
-14-day backtest, n=2272 baseline accuracy 87.9%):
-  ADX 15-20  -> 89.9% (n=493)   "confirmed"
-  ADX 25-30  -> 89.5% (n=324)   "confirmed"
-  ADX 30-35  -> 91.0% (n=233)   "confirmed"
-  ADX 20-25  -> 85.8% (n=458)   worse than baseline
 ADX is computed from live 1-min klines (pandas_ta, length=14), refreshed every
 ~20s — far slower-moving than tick price, so this cadence is enough.
 
@@ -184,33 +173,6 @@ ALERT_MIN_BPS = 2.0         # below this, don't even print a WEAK alert
 # stake) rather than tuned to any target hit rate.
 EARLY_EXIT_MIN_REVERSAL_BPS = 4.0
 
-# Fast-move early warning (added 2026-07-06, the owner: "whenever the price delta
-# is more than 20 the exchange either gives too little $ or the buy in gets
-# blocked... we need to be quick enough when these explosions happen"). A
-# raw-$ ping, independent of tier/stake/side logic — no side/stake
-# recommendation attached; the real tier decision still comes from the normal
-# T+2/T+3/dwell/late/value pipeline.
-#
-# RE-CALIBRATED 2026-07-07 ("remove the noisy alerts and only alert
-# for accuracy >=95%"). A flat $20-any-time rule was firing on ~98% of
-# windows (150 pings/12h) but a $20-40 crossing early in a window is barely
-# better than a coinflip (68-75% direction-matches-final-settle) — there's
-# still 4+ minutes left for price to wander back. Full-history backtest
-# (1,577 settled windows, 06-29 tick archive) of "does the crossing's
-# direction match the window's actual settle" split by seconds-left-at-
-# crossing found NO threshold up to $150 ever reliably clears 95% with
-# >=150s still on the clock — that regime is suppressed outright, size alone
-# doesn't fix an early ping. Accuracy only clears 95% once time is short
-# enough that there's little room left to reverse:
-#   150-240s left: never reliably >=95% (tops out ~91-95% around $100-145)
-#   90-150s left:  $60  -> 96.2% (n=132)
-#   30-90s left:   $50  -> 97.6% (n=124)
-#   <30s left:     $30  -> 96.9% (n=32), climbing to 100% by $40+
-# See required_fast_move_delta() below for the bucket lookup. NOT a stake
-# signal even at 95%+ direction accuracy — this is exactly the big-delta/
-# near-expiry zone already known (LATE trigger redesign, 2026-07-04) to
-# collapse real payout to $1-5 per $90 once the book has priced the obvious
-# side in, so accuracy alone doesn't imply it's profitable to stake.
 FAST_MOVE_ALERT_ENABLED = os.getenv("BINANCE_FAST_MOVE_ALERT_ENABLED", "1") not in ("0", "false", "False", "")
 
 # (seconds_left_floor, required_delta_usd) — first matching row (by descending
@@ -251,39 +213,12 @@ def required_fast_move_delta(secs_left):
 DWELL_FLOOR_BPS = 4.0       # MODERATE's floor -- lowest stake-eligible threshold
 DWELL_SECONDS = 30
 
-# Late-window trigger — a SECOND, independent stake opportunity per window
-# in the last LATE_WINDOW_START_SEC before expiry. REDESIGNED 2026-07-04
-# (was: cumulative move crosses 6bps + 10s hold, 97.4% backtest accuracy).
-# Why the redesign: the owner's real app observations showed the To Win on
-# BIG-delta near-expiry stakes collapses to $1-5 per $90 (the book prices an
-# already-obvious side near $1 — our calibrated model, fit mostly on
-# mid-window points, estimated $7-18 on the same fires). At a real ~3%
-# payout the old 94.8%-accuracy fires were breakeven-to-negative EV despite
-# the headline accuracy. The RETURN lives at SMALL deltas, where the market
-# is still genuinely uncertain: tick replay (1,447 windows / 5 days,
-# scratchpad late_delta_study.py) of "delta enters [$15,$20] band, same
-# sign held 20s, fire 45-90s before expiry" gives 81.6% accuracy at ~0.38
-# model payout = +12.7% EV/trade, n=76 (~15 fires/day, ~3 losers/day) —
-# vs the old rule's +10.1% EV at MODEL payout, which the owner's real numbers
-# say was fiction. 10s hold doubles the fires but drops accuracy to 77.6%
-# (~8 losers/day) — 20s chosen per feedback_minimize_losses. Adding
-# T+3-magnitude filters made EV NEGATIVE (a $15-20 delta that used to be
-# bigger is a fading move) — deliberately not gated on T+3 tier. The band
-# is $-based, not bps-based, because the app's payout economics follow the
-# $ delta while bps floors scale with BTC's price. In-sample caveat as
-# always: constants from the same 5 days they were scored on; re-validate
-# as ticks accumulate.
 LATE_TRIGGER_ENABLED = os.getenv("BINANCE_LATE_TRIGGER_ENABLED", "0") not in ("0", "false", "False", "")
 LATE_WINDOW_START_SEC = 90
 LATE_DELTA_MIN_USD = 15.0   # band floor — below this it's a coin flip (63-72%)
 LATE_DELTA_MAX_USD = 20.0   # band cap — above this the real To Win dies off
 LATE_HOLD_SECONDS = 20
 LATE_TRIGGER_BACKTEST_ACC = 0.798
-# Historical redesigned fires through 2026-08-29 under the current ADX/NY
-# gates and the user-requested ask<=0.85 cap: 260W/66L, 79.8% WR and -2.47%
-# model EV per stake. The high headline WR is below breakeven at the average
-# price paid, so the newly re-enabled signal remains at a fixed conservative
-# fraction; do not Kelly-size it without positive out-of-sample EV.
 LATE_STAKE_PCT = 0.01
 
 # Binance Event Contracts are filled manually and, in practice, the Buy
@@ -291,33 +226,8 @@ LATE_STAKE_PCT = 0.01
 # 0.85. The exchange does not expose that ask via API, so apply the cap to the
 # model-implied ask (1 / (1 + payout)) for every suggested-stake leg.
 MAX_MANUAL_ASK = float(os.getenv("BINANCE_MAX_MANUAL_ASK", "0.85"))
-# Minimum seconds remaining at fire time for the alert to be worth sending
-# (added 2026-07-03, after the FIRST live fire came with only 6s left).
-# Raised 30->45 on 2026-07-04 after the owner confirmed the real "Buy Up" button
-# was DISABLED with 35s still on the clock on a real ~8.3bps window (order
-# book had no ask-side liquidity left — the move was decisive enough that no
-# one would sell the losing side). This means the order cutoff is NOT the
-# flat ~5s previously assumed (that was only ever a confirmed lower bound,
-# from a single 0:02 observation, never verified as the true edge) — it can
-# be liquidity-driven and arrive earlier on exactly the large, one-sided
-# moves this trigger targets. 45s is a safety margin pending more real
-# lockout observations, not a re-derived constant — a fire that can't be
-# acted on is worse than no fire at all (alert noise). Crossings whose hold
-# would complete with less than this remaining simply don't fire.
 LATE_MIN_ACTION_SECONDS = 45
 
-# Live kill bar (added 2026-07-05): the redesigned band opened its first
-# half-day at 2/5 (-$197) — a ~1-in-20 outcome if the 81.6% replay accuracy
-# is real, which is a warning, not yet proof the replay was wrong. Rather
-# than killing a day-old redesign on n=5, this arms an explicit tripwire:
-# once the post-redesign leg has LATE_KILL_MIN_FIRES decided stakes, if
-# live accuracy sits below LATE_KILL_ACC (chosen under the ~74% breakeven
-# at the band's real ~36% payout, with margin so variance alone can't trip
-# it), the trigger disables itself and alerts — no silent decay. Only rows
-# fired at/after LATE_REDESIGN_TS count: earlier rows are the old 6bps
-# rule, a different trigger entirely (see project memory — don't mix).
-# Latches off once tripped; re-enabling is a manual call (same no-auto-
-# resume posture as the go-live hardening).
 LATE_KILL_MIN_FIRES = int(os.getenv("BINANCE_LATE_KILL_MIN_FIRES", "15"))
 LATE_KILL_ACC = float(os.getenv("BINANCE_LATE_KILL_ACC", "0.65"))
 LATE_REDESIGN_TS = datetime(2026, 7, 4, 17, 36, tzinfo=timezone.utc)
@@ -336,118 +246,22 @@ LATE_REDESIGN_TS = datetime(2026, 7, 4, 17, 36, tzinfo=timezone.utc)
 # the ~74% breakeven at the band's real ~36% payout.
 LATE_PAPER_MODE = os.getenv("BINANCE_LATE_PAPER_MODE", "0") not in ("0", "false", "False", "")
 
-# VALUE trigger (added 2026-07-04) — the THIRD stake signal per window,
-# between the primary decision and the late leg's 90s window. Idea (the owner's):
-# after the direction is confirmed, the market often RETRACES toward the
-# strike while keeping its sign — the direction call still stands, but the
-# order book re-prices that side much closer to even money, so the same bet
-# suddenly pays 30-50% instead of ~25%. Fire at that value moment.
-# Validated on 450 real decided windows (tick history since Jul 1), firing
-# when calibrated est. payout >= target with the sign stable 10s, decision..
-# expiry-90s scan range:
-#   all tiers @30%:      208 fires, 78.8% WR, 44 losers  (retraces on weak
-#   MODERATE tiers @30%: 158 fires, 75.3% WR, 39 losers   tiers are too often
-#                                                          real reversals)
-#   STRONG+ @30%, 10s:    31 fires, 93.5% WR,  2 losers, avg payout 37.5%,
-#                         EV +28.7%/trade — the highest per-trade EV of any
-#                         leg in the system; chosen per feedback_minimize_losses.
-# Same small-sample caveat as the other triggers: revisit as data accumulates.
 VALUE_TRIGGER_ENABLED = os.getenv("BINANCE_VALUE_TRIGGER_ENABLED", "0") not in ("0", "false", "False", "")
 VALUE_PAYOUT_TARGET = 0.30
 VALUE_DWELL_SECONDS = 10
 VALUE_TIERS = {"STRONG", "VERY STRONG", "EXTREME"}
 VALUE_STAKE_PCT = 0.01  # flat, same no-Kelly-until-sample posture as LATE_STAKE_PCT
 
-# ---------------------------------------------------------------------------
-# SWING_FADE (added 2026-07-26) — the FOURTH signal, and the only leg in this
-# file whose edge survived measurement. It BUYS THE LOSING SIDE: after T+3,
-# when the market has moved enough that the opposite contract is cheap, take
-# the cheap side and hold to expiry. It is a fade, not a continuation bet, so
-# it is deliberately NOT gated on tier/ADX/ATR — those all select for
-# continuation and would invert it.
-#
-# Where the rule comes from: Polymarket's SWINGFADE book, ported onto the
-# Binance 5-min clock (PM windows are also 5 minutes, so PM's "elapsed 180s"
-# is exactly Binance T+3). Validated on 14 days of REAL two-sided quotes
-# captured in polymarket_updown_t2probe / re_flip_shadow (250,236 snapshots,
-# 4,086 BTC windows), with outcomes settled on the BINANCE feed — per-window,
-# first qualifying snapshot, one fire per window:
-#   cheap ask 0.03-0.235, elapsed >= 180s : n=425, 86W, WR 20.2% vs 15.4%
-#       breakeven, EV +31.7%, bootstrap 95% CI [+0.12, +0.78] per $1, p=0.004
-#   the same band restricted to PM's own 180-220s : n=106, EV +38.8%, p=0.047
-# The BROAD band is the stronger cell — narrowing to 180-220s cuts n by 4x and
-# WEAKENS significance. That is why FADE_ELAPSED_MAX_SEC is the whole window
-# rather than PM's 220s cap. Cells tightened further on adx_slope/excursion
-# score higher still but are re-fits on the data the rule was chosen from;
-# they are deliberately NOT encoded here.
-#
-# THREE caveats that must survive any future edit of this block:
-#  1. The asks above are POLYMARKET's, from a CLOB. Binance Event Contracts
-#     are house-quoted and publish NO orderbook API — there is no Binance ask
-#     anywhere in this system. cheap_ask_now() below is therefore a MODEL
-#     price (1 - assumed market price of the favoured side), not an observed
-#     one. If a real Binance quote capture ever lands, re-derive the band on
-#     it before trusting these numbers.
-#  2. Binance and Chainlink (which PM settles on) disagree on 4.87% of
-#     windows — a hard floor on how well this transfers.
-#  3. The spread check that gates the whole idea passed on PM: the two sides
-#     sum to 1.0108 mean / 1.0100 median, and only 0.83% of snapshots exceed
-#     1.034, which is where this edge would break even. Binance's own spread
-#     is unmeasured.
 FADE_TRIGGER_ENABLED = os.getenv("BINANCE_FADE_TRIGGER_ENABLED", "1") not in ("0", "false", "False", "")
 
-# FADE-ONLY MODE (added 2026-07-26, the owner's call after the measurement below).
-# When False, every CONTINUATION leg — the primary T+2/dwell/T+3 decision, the
-# LATE leg and the VALUE leg — goes alert-only: windows still tier, alert to
-# console, persist, and accumulate accuracy history, they just never stake.
-# SWING_FADE is untouched and keeps firing.
-#
-# Why: on post-refit data (>= 2026-07-05 12:00, n=3,045 windows / 21 days) the
-# continuation side has no edge left to trade. Per tier, EV vs the price
-# actually paid: EXTREME +6.6% (n=40), VERY STRONG +1.8% (n=80), STRONG +0.19%
-# (n=1,199 — flat on the only sample big enough to trust), MODERATE-STRONG
-# -0.70%, MODERATE -3.71%, WEAK -4.29%. Confirmed independently on 4,023
-# windows of REAL two-sided quotes: no ask threshold from 0.60 to 1.00 produces
-# positive EV (all p >= 0.72). The book is efficiently priced; the fade is the
-# only leg that measured positive.
-#
-# This is a DELIBERATE STOP, not a bug and not a gate to "fix". Turning it back
-# on is a decision to trade a leg that has been measured flat — do that only
-# with new evidence, not because the dashboard looks quiet. Alert-only is
-# chosen over a hard disable so the accuracy record keeps building for exactly
-# that future re-evaluation (same posture as NO_STAKE_TIERS).
 CONTINUATION_STAKE_ENABLED = os.getenv("BINANCE_CONTINUATION_STAKE_ENABLED", "1") not in ("0", "false", "False", "")
 FADE_ELAPSED_MIN_SEC = float(os.getenv("BINANCE_FADE_ELAPSED_MIN_SEC", "180"))
 FADE_CHEAP_ASK_MIN = 0.03
-# PM ships 0.235. TIGHTENED to 0.16 for Binance — and this one IS fit on
-# Binance replay, not ported, so it carries a weaker provenance than the rest
-# of this block and is called out as such. Reason it had to move: at PM's
-# 0.235 the leg fires 118x/day, and FILLS ON THIS PRODUCT ARE MANUAL. A
-# signal nobody can act on is noise, and the same "a fire that can't be acted
-# on is worse than no fire" rule already governs LATE_MIN_ACTION_SECONDS.
-#
-# Volume/EV surface over 7,703 windows / 26 days (excursion cap x ask cap,
-# spread-inclusive asks, one fire per window). EV is POSITIVE in 19 of the 20
-# cells swept, so the direction is robust rather than a lone survivor — but
-# the magnitude AT THE SELECTED CELL is optimistically biased by having
-# chosen it, and should not be quoted as the expected forward return:
-#     exc<=4  ask<=0.120 :  14.3/day  WR 15.3%  EV +90.1%  p=0.0000
-#     exc<=4  ask<=0.160 :  22.7/day  WR 15.4%  EV +35.7%  p=0.0017   <- shipped
-#     exc<=5  ask<=0.200 :  54.3/day  WR 18.5%  EV +34.6%  p=0.0000
-#     exc<=8  ask<=0.235 : 117.9/day  WR 16.7%  EV +17.5%  p=0.0001   (PM's band)
-# 0.120 scores best but sits at the largest moves, which is exactly where the
-# 2026-07-04 buy-button lockout was observed — best EV, worst fillability. The
-# 0.160 cell is the compromise: actionable volume, still p<0.01, and not at
-# the extreme of the move distribution.
 FADE_CHEAP_ASK_MAX = float(os.getenv("BINANCE_FADE_CHEAP_ASK_MAX", "0.16"))
 # Sign must hold this long before firing — same anti-noise device as the other
 # legs. 10s matches VALUE_DWELL_SECONDS; not independently tuned (tuning it on
 # the same 14 days would be the re-fit this block already refuses).
 FADE_DWELL_SECONDS = 10.0
-# Flat 1% of bankroll. NOT Kelly: Kelly at a 20% win rate against a ~5.5x
-# payout would size far larger, on an n=425 in-sample estimate, which is
-# exactly what feedback_full_run_validation_discipline forbids. On the $200
-# cap this is a $2 ticket — deliberately small until live sample exists.
 FADE_STAKE_PCT = float(os.getenv("BINANCE_FADE_STAKE_PCT", "0.01"))
 # A fade needs less lead time than a continuation bet (it is the side the
 # market WANTS to sell — see fill_probability's note), but a fire nobody can
@@ -535,7 +349,6 @@ def fill_probability(ask, seconds_remaining):
       - The cheap side is the side the market wants to sell, so it should be
         the more fillable one. NOTE this mechanism is NOT confirmed: on
         Polymarket the opposite holds (the expensive side carries 4-50x more
-        depth — median $9,006 fillable at ask 0.95-1.00 vs $93 at 0.10-0.15),
         but PM is a CLOB and Binance is house-quoted, so PM depth does not
         transfer. Treat the cheap-side optimism here as the weakest part of
         this function and the first thing to correct from real attempts."""
@@ -560,27 +373,6 @@ def fill_probability(ask, seconds_remaining):
              else "doubtful" if p >= 0.20 else "unlikely")
     return p, label
 
-# T+2 backward-dwell filter (added 2026-07-04) — confirmation for the
-# T+2-exact early path that costs ZERO waiting (and therefore zero To-Win):
-# instead of holding the fire for N seconds AFTER T+2 (rejected — payout
-# decays with elapsed time, see assumed_payout_for_time), it checks the
-# ticks ALREADY SEEN at the T+2 snapshot. Both real $450 early-path losers
-# (2026-07-04 03:30 and 16:00 UTC) fired AT the exact extreme of a move
-# that had held its tier floor for only 17-19.5s before T+2, then fully
-# reversed by T+3 (the original T+3 rule would have staked nothing).
-# Tick replay, 1,440 reconstructed windows / 5 days, STRONG+ floor,
-# NY-open block mirrored: requiring the floor already held >=30s before
-# T+2 AND price within 5bps of its favorable extreme cut losers 52 -> 32
-# (-38%) at 89.8% -> 93.0% accuracy, EV +67.8 -> +64.4 stake-units (within
-# noise), with both live losers never firing at all (reversed by T+3, so
-# the deferral to the dwell/T+3 paths skipped them entirely — which also
-# silences the VALUE leg, since it only fires after a staked primary).
-# Windows that fail this filter are NOT rejected — they just fall through
-# to the existing mid-window dwell / T+3 paths, exactly as if the T+2
-# snapshot hadn't tier-qualified. 20s would have been knife-edge (0.5s
-# above the 16:00 loser's 19.5s); 30s chosen for margin. In-sample caveat:
-# thresholds picked on the same 5 days they were evaluated on — re-validate
-# as binance_5min_ticks accumulates (scratchpad backward_filter_test2.py).
 T2_FILTER_ENABLED = os.getenv("BINANCE_T2_BACKWARD_FILTER_ENABLED", "0") not in ("0", "false", "False", "")
 T2_BACKWARD_DWELL_SECONDS = 30.0  # floor must have been held this long pre-T+2
 T2_MAX_RETRACE_BPS = 5.0          # max giveback from the favorable extreme
@@ -591,41 +383,10 @@ T2_MAX_RETRACE_BPS = 5.0          # max giveback from the favorable extreme
 # unfiltered (they're 0.5-1% stakes with their own low-ADX gate).
 T2_FILTER_MIN_BPS = 8.0           # filter scope + the backward hold bar
 
-# T+3/dwell backward filter (added 2026-07-05, "prune out bad cases" —
-# STRONG's real payout is thin enough that breakeven accuracy runs 90-94%
-# depending on timing, so a full-stake loss costs far more than a thin win
-# earns). Reconstructed STRONG/VERY STRONG/EXTREME T+3 decisions over the
-# full 18-month `candles` history: baseline 93.25% (n=47,111), robust across
-# all 4 quarters (92.4-94.7%). Excluding windows that either (a) flipped
-# sign between T+2 and T+3, or (b) shrank from T+2 to T+3 AND retraced more
-# than T3_MAX_RETRACE_BPS off their own [T+2,T+3] favorable extreme, raises
-# the KEPT population to ~94.5% (clearing the ~94% T+3-timing breakeven bar)
-# while the EXCLUDED ~22% sits at ~88-90% (clearly below breakeven) — held
-# in all 4 quarters individually (kept 93.9-95.6% vs excluded 87.1-90.2%).
-# Unlike t2_backward_filter, this does NOT defer to a later checkpoint —
-# T+3/dwell are already the last main-decision checkpoints, so a failed
-# check here is a genuine no-stake for that window (the LATE/VALUE triggers
-# remain separate, independently-gated rescue mechanisms untouched by this).
-# MODERATE-STRONG added 2026-07-05 alongside the ATR-ratio filter below —
-# the SAME fading-move check also improves it on its own (within its
-# existing ADX<15 scope: 86.3% -> 88.5%), validated the same way.
 T3_BACKWARD_FILTER_ENABLED = os.getenv("BINANCE_T3_BACKWARD_FILTER_ENABLED", "0") not in ("0", "false", "False", "")
 T3_BACKWARD_FILTER_TIERS = {"STRONG", "VERY STRONG", "EXTREME", "MODERATE-STRONG"}
 T3_MAX_RETRACE_BPS = 3.0
 
-# ATR-ratio filter (added 2026-07-05, "look deeper... 98% accuracy" — ADX
-# turned out to be the wrong lens; what actually separates winners from
-# losers is how big THIS move is relative to how volatile the market has
-# recently been, not whether it's currently trending). Reconstructed the
-# full 18-month `candles` history with Wilder's ATR(14) expressed as bps of
-# price: on top of the fading-move filter above, requiring
-# abs(decision_bps)/ATR_bps >= ATR_RATIO_MIN raises STRONG/VERY STRONG/
-# EXTREME to 98.4% (n=15,352, 31.5% of pool) and MODERATE-STRONG (within its
-# existing ADX<15 scope) to 98.2% (n=224, 10.3% of that pool) — both held
-# in EVERY one of 4 independent quarters (98.38-98.53% and 95.65-100%
-# respectively), not a fluke. Volume (candles.volume) was also tested as a
-# third dimension — weaker than ATR alone and added nothing once stacked on
-# top of the ATR ratio, so it's deliberately not part of this filter.
 ATR_RATIO_FILTER_ENABLED = os.getenv("BINANCE_ATR_RATIO_FILTER_ENABLED", "0") not in ("0", "false", "False", "")
 ATR_RATIO_FILTER_TIERS = {"STRONG", "VERY STRONG", "EXTREME", "MODERATE-STRONG"}
 ATR_RATIO_MIN = 2.0
@@ -637,39 +398,6 @@ ATR_PERIOD = 14
 # t2_backward_filter shipped, so this is a straight stop, not experimental.
 T2_EARLY_STRONG_DISABLED = os.getenv("BINANCE_T2_EARLY_STRONG_DISABLED", "1") not in ("0", "false", "False", "")
 
-# Minimum expected-return floor (added 2026-07-05, "if we have only 2 or 3
-# dollar return no point sending the signal") — applied to ALL THREE signal
-# types (main STAKE, LATE, VALUE): below this expected $ payout on
-# BANKROLL_USDT, the signal is treated as full no-stake, not just a
-# silenced Telegram alert.
-#
-# LOWERED 5.0 -> 1.0 on 2026-07-26. The $5 floor silently darkened the entire
-# book: ZERO stakes fired between 2026-07-07 and 2026-07-26 while 25-79
-# STRONG+ windows qualified per day. Cause is arithmetic, not a bug — the
-# floor is an ABSOLUTE $ test applied to
-#     BANKROLL_USDT x stake_pct x assumed_payout,
-# and every real user is capped at $200 (binance_5min_user_capital, see
-# project_binance_capital_cap_200). On $200, STRONG's real payout (median
-# 0.088 post-refit) at its ladder rung yields a median expected return of
-# $1.42 — a $5 floor passes 2.0% of STRONG+ windows, $2 passes 15.4%, $1
-# passes 97.7%. The floor and the $200 cap were mutually unsatisfiable.
-# 1.0 is chosen as the largest floor that still lets the book run at the
-# capital that actually exists; it is a liveness constant, NOT an edge claim
-# (see the payout-floor finding recorded against BANKROLL_USDT below).
-# SECOND PASS, same day: 1.0 was still a kill switch. At the $200 cap a STRONG
-# window sizes to ~$8.20 and the real T+3 payout for 8-13bps is 0.064 (the
-# market z-curve clamps at z=1.5562 -> p=0.940 above 10bps), so expected return
-# is $0.52 — under a $1 floor. Only EXTREME ($20 stake) cleared it. The first
-# fix moved the number without fixing the DEFECT, which is that an ABSOLUTE $
-# floor is meaningless against a return that scales with bankroll: it is
-# permissive at $1000 and a total block at $200, with no warning either way.
-#
-# Now expressed as a FRACTION of bankroll, resolved at decision time (bankroll
-# is refreshed from the user's capital every 60s, so an import-time constant
-# would go stale). 0.2% of bankroll: $0.40 at the $200 cap, $2 at $1000 —
-# proportional at any capital, and it can never again silently darken the book
-# because someone changed the cap. The absolute env var still wins if set, for
-# a hard manual override.
 MIN_EXPECTED_RETURN_FRAC = float(os.getenv("BINANCE_MIN_EXPECTED_RETURN_FRAC", "0.002"))
 _MIN_EXP_RET_ABS = os.getenv("BINANCE_MIN_EXPECTED_RETURN_USDT", "").strip()
 MIN_EXPECTED_RETURN_USDT = float(_MIN_EXP_RET_ABS) if _MIN_EXP_RET_ABS else None
@@ -682,7 +410,6 @@ def min_expected_return():
 
     IMPORTANT, and the reason this is a floor rather than an edge test: on
     post-refit data the T+3 continuation leg has essentially no edge left
-    (STRONG +0.19% over n=1,199 — see the note on BANKROLL_USDT). This
     function decides whether a signal is worth a human's attention, NOT
     whether it is profitable. Do not read a passing window as a good bet."""
     if MIN_EXPECTED_RETURN_USDT is not None:
@@ -1339,7 +1066,6 @@ def reconstruct_boundary_price(anchor):
 
 def preload_recent_ticks():
     """Refill the in-memory tick buffer from binance_5min_ticks on startup
-    (added 2026-07-03, the owner noticed the live chart collapsed to ~45s of data
     after a restart — the deque is in-memory and was starting empty even
     though every tick is already persisted). Returns a list of
     {"t": iso, "p": price} dicts, oldest first, capped at TICK_BUFFER_LEN."""
@@ -1514,14 +1240,6 @@ def get_cumulative_stats():
             if not stake_map.get(anchor.isoformat()):
                 continue
             if stake_pct is None and stake_usdt is not None:
-                # Rows from before per-user stake_pct tracking existed
-                # (added 2026-07-02) only ever recorded the raw $ amount.
-                # BANKROLL_USDT was a flat $1000 default for all of them
-                # (confirmed: stake_usdt/1000 exactly reproduces the old
-                # static ladder's 1.5/2.5/3.5/5% values with no remainder)
-                # — derive the equivalent fraction so these ~37 real
-                # trades (all from 2026-07-01) aren't silently dropped from
-                # the fraction-based sum the dashboard actually displays.
                 stake_pct = stake_usdt / LEGACY_BANKROLL_USDT
             # Payout-cap backfill (2026-07-05, see project memory 'payout cap
             # replay'): rows staked before the cap shipped have capped_*/
@@ -1600,49 +1318,6 @@ TIERS = [
     (2.0, "WEAK", 0.691),
 ]
 
-# Suggested stake sizing (added 2026-07-01, the owner provisioned 1000 USDT).
-# Deliberately far below full Kelly: at these win rates a full/half-Kelly
-# calc would suggest 60-90%+ of bankroll per window, which is not sane given
-# (a) Binance's actual Event Contract payout ratio has never been confirmed
-# (assumed conservative ~0.80, not even-money), (b) top tiers rest on thin
-# backtest samples (n=95-189), (c) fee/slippage drag on the edge is unchecked,
-# (d) capital preservation outranks max EV per the standing "do not lose"
-# directive. Ladder is a fixed pct-of-bankroll per tier, one rung higher if
-# ADX-confirms (see feedback_minimize_losses). WEAK / unfavourable-ADX stay
-# $0 via should_stake() regardless of everything below.
-#
-# Reweighted 2026-07-03 ("profit ramp" rework) by REAL historical $ edge per
-# tier (all-time, backfilled from binance_5min_windows), not equal
-# increments down the tier list as before: STRONG +7.4% (n=71, the largest,
-# most statistically solid sample), VERY STRONG +5.0% (n=10), EXTREME +3.3%
-# (n=5) all showed genuine positive real-money return. MODERATE-STRONG
-# -17.0% (n=29) and MODERATE -26.8% (n=41) showed genuine, real historical
-# losses — and by construction their assumed payout sits at only their own
-# breakeven point (see MIN_EDGE_MARGIN above), so they carry the thinnest
-# possible cushion even in the best case. Bumped STRONG's two sub-bands up,
-# cut MODERATE/MODERATE-STRONG's baseline sharply (not to zero — the dynamic
-# gate is still the mechanism that fully pauses them, per the owner's call to
-# keep it dynamic rather than hard-exclude; this is their baseline when the
-# gate says they're eligible, not an additional gate).
-# DEFAULT LOWERED 1000 -> 200 on 2026-07-26. This is the reference capital the
-# $ figures and the MIN_EXPECTED_RETURN_USDT floor are computed against, and it
-# was five times larger than any capital that actually exists: every row in
-# binance_5min_user_capital is capped at $200 (project_binance_capital_cap_200),
-# so the gate was being evaluated on a bankroll nobody holds. Aligning it makes
-# the displayed stake/return honest and makes the floor above mean what it says.
-# NOTE this changes the BASIS of new $ figures only — historical rows keep the
-# stake_usdt/est_return_usdt they were written with, so cumulative P&L spanning
-# 2026-07-26 mixes a $1000-basis past with a $200-basis present.
-#
-# Recorded here because it is the reason sizing is no longer worth tuning: on
-# post-refit data (>= 2026-07-05 12:00, n=3,045 windows / 21 days) the T+3
-# continuation leg has no edge left to size. EV by payout floor is NEGATIVE and
-# gets worse as the floor rises (no floor -1.13%, b>=0.10 -1.75%, b>=0.15
-# -3.84%), and per tier: EXTREME +6.6% (n=40), VERY STRONG +1.8% (n=80),
-# STRONG +0.19% (n=1,199 — flat on a solid sample), MODERATE-STRONG -0.70%,
-# MODERATE -3.71%, WEAK -4.29%. An earlier monotone "payout floor fixes it"
-# result was an artifact of pre-2026-07-04 rows written under the old,
-# over-generous payout model — do not re-derive it without the date filter.
 BANKROLL_USDT = float(os.getenv("BINANCE_STAKE_BANKROLL_USDT", "200"))
 TELEGRAM_BANKROLL_USERNAME = os.getenv("BINANCE_TELEGRAM_BANKROLL_USER", "admin")
 STAKE_PCT_LADDER = [0.005, 0.01, 0.03, 0.04, 0.05]
@@ -1658,96 +1333,13 @@ STAKE_PCT_TIERS = [
 
 # Validated "ADX-confirmed" bands (>=4bps base) — 20-25 intentionally excluded.
 ADX_CONFIRMED_BANDS = [(15.0, 20.0), (25.0, 30.0), (30.0, 35.0)]
-# ADX 20-25 tested WORSE than the unfiltered baseline (85.8% vs 87.9%, n=458) —
-# explicitly unfavourable, not just "unconfirmed". ADX>=35 also tested worse
-# (overextended trend, high reversal risk). Combined with WEAK tier
-# (2-4bps, 69.1% backtest accuracy), all are now hard "no stake" calls.
 ADX_UNFAVOURABLE_BANDS = [(20.0, 25.0), (35.0, float("inf"))]
-# Scoped 2026-07-05 ("isolate the winners" in the no-stake bucket) —
-# the bands above were validated on the whole >=4bps population pooled
-# across tiers (n=458/2272), never re-checked per-tier. Reconstructed the
-# full 18-month `candles` history split by tier: STRONG (n=38,153),
-# VERY STRONG (n=6,563) and EXTREME (n=4,053) show NO gap in these bands
-# (within ~1-2pp of every other ADX band, holding across all 4 quarters of
-# the 18 months) — the pooled finding was being driven by MODERATE-STRONG,
-# which DOES show a real, consistent gap (84.5% vs 87.0% confirmed, n=17,071)
-# and stays gated. Confirmed live: 101 STRONG + 11 VERY STRONG + 1 EXTREME
-# window were blocked by this rule in just the first 5 days of live data,
-# at 92.1%/90.9%/100% accuracy — comparable to or better than each tier's
-# own currently-staked population.
 ADX_UNFAVOURABLE_EXEMPT_TIERS = {"STRONG", "VERY STRONG", "EXTREME"}
-# MODERATE added 2026-07-05 (the owner's call — supersedes the 07-03 "keep it
-# dynamic, not hard-exclude" note above): full Jul 1-5 audit with ALL current
-# gates retro-applied (backward filter, NY floor, LOW_ADX_ONLY_TIERS) still
-# left MODERATE contributing 3 of the 6 residual losers for 1.3% of profit
-# (+$74 of $5,647; live 80% vs its 85% auto-gate bar). Alert-only now:
-# windows still tier, alert and accumulate history (clean data for a future
-# re-enable) — they just never stake. Applies retroactively to displayed
-# history/P&L via compute_retroactive_gated_stats(), which reads this set.
-# VERY STRONG + MODERATE-STRONG added 2026-07-05 (the owner's call, pending more
-# data) — after enabling the T3-backward + ATR-ratio filters (backfilled,
-# not yet live), their small live samples moved the WRONG way (VERY STRONG
-# 95.8%->92.9% n=14, MODERATE-STRONG 91.7%->85.7% n=7), too small to trust
-# either direction. Same alert-only treatment as MODERATE above: windows
-# still tier, alert and accumulate history, they just never stake — revisit
-# once more live data accumulates. STRONG/EXTREME unaffected (95.1%/100%,
-# essentially unchanged by the same filters at their larger sample sizes).
 NO_STAKE_TIERS = {"WEAK", "MODERATE", "VERY STRONG", "MODERATE-STRONG"}
 
-# Low-ADX-only gate for MODERATE/MODERATE-STRONG (added 2026-07-03). The
-# universal ADX bands above were validated on the whole >=4bps population,
-# not per-tier — the owner noticed MODERATE fires most often when the market is
-# genuinely directionless, and checking that directly (14-day candles
-# reconstruction) confirmed both of these tiers don't fit the universal
-# bands at all: MODERATE's accuracy is actually WORST in the "confirmed"
-# 25-30 band (73.6%) and BEST at low ADX (0-15: 84.1%, tightened to ADX<15
-# + outside NY-open: 85.9%, n=78); MODERATE-STRONG shows the same shape
-# (0-15: 92.2%, ex-NY: 93.6% n=47, vs 82-88% in the 20-35 range) — the
-# opposite pattern from STRONG+, where mid-range ADX bands help. Both
-# clear their own required_edge_acc bar restricted to ADX<15 (MODERATE
-# 85.9% vs 85.0% bar; MODERATE-STRONG 93.6% vs 90.7% bar) where the
-# unfiltered blend does not. Costs volume (~13% of MODERATE's windows,
-# ~10% of MODERATE-STRONG's) for tiers that go from marginal/negative to
-# genuinely +EV.
 LOW_ADX_ONLY_TIERS = {"MODERATE": 15.0, "MODERATE-STRONG": 15.0}
 
-# ---------------------------------------------------------------------------
-# WEAK-EDGE: opt-in high-risk carve-out of the WEAK tier (added 2026-07-04).
-# 30-day conditional-accuracy study of the 3.5-4.0bps sub-band (see project
-# memory "WEAK 3.5-4.0bps band conditional-accuracy study"): the band's
-# blended 73.5% accuracy is exactly the market's breakeven, but restricted to
-# a QUIET tape it runs meaningfully hotter, robust across both independent
-# 15-day halves:
-#   ADX < 15              -> 85.7% (n=49)
-#   regime == RANGE       -> 82.6% (n=69)
-#   combined ADX<15|RANGE -> 81.0% (n=84, ~2.8/day, EV +$10.1/$100 at the
-#                            band's ~36% payout; survives a 20% payout haircut)
-# Economic logic: a 3.5-4bps 3-minute move in a quiet, low-vol market is an
-# outsized impulse relative to noise and continues; the same move in a loud
-# tape is noise (vol-expand 62.5%, high-ATR 64.4%, NY 16-21 UTC 66.0%).
-#
-# HIGH RISK, deliberately opt-in everywhere: WEAK stays in NO_STAKE_TIERS;
-# a qualifying window is only rebranded to the WEAK-EDGE pseudo-tier when
-# ALL of: env flag on, |decision bps| in [3.5, 4.0), and (ADX < 15 or RANGE
-# regime) — and only at the T+3 checkpoint (the early T+2/dwell paths never
-# reach WEAK-band moves; the study's decision point was T+3). Dashboard
-# users additionally need a per-user opt-in checkbox
-# (binance_5min_user_capital.weak_edge_optin) before the stake is shown to
-# them. The filter is half-split robust but still derived in-sample on the
-# same 30 days — the per-tier auto-gate below (WEAK-EDGE is a member) is the
-# live safety net, per feedback_full_run_validation_discipline.
 WEAK_EDGE_ENABLED = os.getenv("BINANCE_WEAK_EDGE_ENABLED", "0") not in ("0", "false", "False", "")
-# Live kill bar (added 2026-07-05, after WEAK-EDGE went 0-for-2 live —
-# feedback_verify_both_toggles_before_off.md — while the only "off" lever
-# was a manual env var + restart nobody was watching). Mirrors LATE's
-# LATE_KILL_MIN_FIRES/LATE_KILL_ACC pattern exactly: once >=MIN_FIRES
-# decided WEAK-EDGE stakes exist, if live accuracy is below KILL_ACC the
-# tier disables itself for the rest of this process (no more STAKE alerts —
-# NO STAKE windows were already console-only, never Telegram, since
-# 2026-07-01). ACC default of 0.76 is the owner's own stated bar ("kill if live
-# acc <~76%" — the +EV floor at this band's real ~36% payout). Latches on
-# permanently once tripped; re-enabling is a manual call, same no-auto-
-# resume posture as LATE and the go-live hardening generally.
 WEAK_EDGE_KILL_MIN_FIRES = int(os.getenv("BINANCE_WEAK_EDGE_KILL_MIN_FIRES", "10"))
 WEAK_EDGE_KILL_ACC = float(os.getenv("BINANCE_WEAK_EDGE_KILL_ACC", "0.76"))
 WEAK_EDGE_LABEL = "WEAK-EDGE"
@@ -1755,11 +1347,6 @@ WEAK_EDGE_BAND_LO = 3.5
 WEAK_EDGE_BAND_HI = 4.0
 WEAK_EDGE_ADX_MAX = 15.0
 WEAK_EDGE_BACKTEST_ACC = 0.810   # 30-day conditional accuracy of ADX<15|RANGE
-# Flat 0.5% of bankroll (MODERATE's baseline rung) — deliberately NOT
-# Kelly-sized: assumed_payout_for(WEAK-EDGE) would be (1-0.81)/0.81 = 23.5%,
-# but the market prices this BAND at its blended 73.5% (~36% payout)
-# regardless of our filter, so Kelly against the too-thin 23.5% proxy would
-# zero out a genuinely +EV stake. Flat & small until live sample says more.
 WEAK_EDGE_STAKE_PCT = 0.005
 # RANGE regime mirrors the backtest's vectorized definition (predict scripts:
 # adx<18 AND NOT vol-expanding AND ATR contracting), computed from the same
@@ -1819,50 +1406,6 @@ def refresh_range_regime(klines_df, adx_value):
         print(f"[{datetime.now(timezone.utc).isoformat()}] range-regime refresh failed: {e}", flush=True)
 
 
-# Adaptive auto on/off gate per tier (added 2026-07-03). the owner noticed staked
-# accuracy dropped ~10pt overall; traced to MODERATE (82.0% backtest -> 50.0%
-# live, n=9) and MODERATE-STRONG (87.7% -> 70.0%, n=10) collapsing same-day
-# while STRONG stayed at 100%. Rather than a one-time manual tighten, each
-# tier's OWN rolling live accuracy (from binance_5min_windows, survives
-# restarts) is compared against ITS OWN backtest accuracy, not a flat bar
-# shared across tiers — deliberately, because payout differs by tier: a
-# smaller confirmed move (MODERATE) means the market is less certain / prices
-# it closer to even money, so it pays out MORE per win (e.g. ~20-25% seen in
-# practice) and does not need as high a hit-rate to stay +EV as STRONG+,
-# where the market has already priced in high confidence and the payout is
-# thin (~8-13% seen in practice), demanding near-backtest accuracy just to
-# break even. Anchoring the gate to each tier's own backtest_acc (used here
-# as a proxy for the market's implied breakeven probability) means MODERATE
-# isn't held to a stricter bar than its economics require — it only gets
-# switched off when it falls short of ITS OWN normal range, not some
-# one-size-fits-all threshold.
-#   disable when rolling_acc < backtest_acc - AUTO_GATE_DISABLE_MARGIN
-#   re-enable when rolling_acc >= backtest_acc + MIN_EDGE_MARGIN
-# (re-enable bar is ABOVE backtest_acc, not below it — see MIN_EDGE_MARGIN
-# below for why; this plus the disable margin gives a wide hysteresis band,
-# no flapping).
-# MIN_N guards against judging off tiny samples — EXTREME/VERY STRONG rarely
-# hit 8 staked+decided windows in the lookback, so they stay ungated in
-# practice without needing a separate carve-out.
-#
-# MIN_EDGE_MARGIN (added 2026-07-03, "profit ramp" rework): backtest_acc is
-# each tier's OWN breakeven point by construction (assumed_payout is derived
-# from it), so "rolling_acc >= backtest_acc" alone means zero edge, not a
-# real one — worked through concretely with the owner: at 82% WR and $150
-# stakes, 18 losses = -$2,700, requiring wins to average +21.95% just to
-# break even, which is exactly MODERATE's assumed payout (22.0%, from its
-# own 82.0% backtest_acc) with no cushion at all. The OLD enable threshold
-# (backtest_acc - 3pp) let a paused tier resume staking while still
-# *below* its own breakeven — fixed to require a REAL cushion above
-# breakeven instead. Also gates Kelly sizing itself (see
-# kelly_fraction_for()) so it doesn't size up on a razor-thin, likely-noise
-# edge just barely over zero.
-# WEAK-EDGE included (2026-07-04) so the experimental high-risk carve-out
-# gets the same self-monitoring as everything else (disable below 71%,
-# re-enable at 84%); at ~2.8 fires/day it rarely reaches MIN_N in 12h, so in
-# practice it stays ungated like EXTREME — but a genuine cold streak within
-# one day still trips it. Kelly sizing is exempted for it (see
-# WEAK_EDGE_STAKE_PCT's comment + stake_fraction()).
 AUTO_GATE_TIERS = {"EXTREME", "VERY STRONG", "STRONG", "MODERATE-STRONG", "MODERATE", "WEAK-EDGE"}
 AUTO_GATE_LOOKBACK_HOURS = 12
 AUTO_GATE_MIN_N = 8
@@ -2063,17 +1606,6 @@ def refresh_auto_gates():
 NY_TZ = ZoneInfo("America/New_York")
 NY_OPEN_GATE_START_MIN = 9 * 60 + 30   # 09:30 New York
 NY_OPEN_GATE_END_MIN = 12 * 60         # 12:00 New York
-# Raised 10 -> 20 on 2026-07-04 (loser elimination pass): the 10-20bps
-# in-window band is the weakest staked accuracy anywhere in the system
-# (87.7% over the 18-month backtest vs >=94.9% for everything else that
-# stakes), and both live NY-window losers on record (07-02 14:05 at
-# 10.6bps, 07-02 14:35 at 18.1bps — full V-reversals after the decision)
-# sat in exactly that band, while all five live in-window stakes >=20bps
-# won. Blocking 10-20 sacrifices a thin +EV (~+0.14/stake at 87.7% acc,
-# ~0.30 payout) for materially fewer losers, per feedback_minimize_losses.
-# Side effect: the old "10-20bps stakes one rung smaller" zone is now
-# empty (hard-blocked instead) — that rung-cut code path is dormant, not
-# wrong. Env-overridable for quick revert without a code change.
 NY_OPEN_MIN_STAKE_BPS = float(os.getenv("BINANCE_NY_MIN_STAKE_BPS", "20"))
 # (floor_bps, accuracy) measured 09:30-12:00 NY weekdays over the same
 # 18-month backtest — replaces the all-hours TIERS accuracy in alerts/
@@ -2114,17 +1646,6 @@ def tier_for(abs_bps):
     return None, None
 
 
-# T=0 informational lean (added 2026-07-04): NOT a stake signal. Per
-# scripts/predict_net_streak_reversal.py's validated result, fading the net
-# color of the trailing 5 closed 1-min candles gets 51.8% accuracy (n=4018,
-# p=0.011) predicting the NEXT 5-min direction — real but far too thin to
-# survive fees/spread, unlike the T+3 continuation edge this monitor stakes
-# on. Every other from-scratch (T=0) method tried (rule heuristics, trained
-# ML, a 10k-combo ADX x ATR grid search, the bot's own regime classifier)
-# landed at ~50-55%, indistinguishable from chance — see
-# [[project_binance_5min_continuation_monitor]] Finding 1. This function
-# exists to show an early, honestly-labeled low-confidence lean at window
-# open while T+2/T+3 confirmation is pending — never gate stake_ok/tier on it.
 T0_LEAN_ACCURACY = 0.518
 
 
@@ -2203,25 +1724,6 @@ def stake_pct_for(abs_bps):
     return 0.0
 
 
-# Kelly-informed sizing (added 2026-07-03) — on top of the fixed ladder above.
-# Confirmed mechanism (see project memory): each contract share redeems $1 if
-# correct / $0 if wrong, and the price you pay reflects the crowd's implied
-# probability. We still can't read that live price (no API for this product),
-# but each tier's own backtest_acc is the best available proxy for it, which
-# gives an assumed payout b = (1-backtest_acc)/backtest_acc for that tier —
-# same proxy already used by the auto-gate above. Comparing the tier's
-# ROLLING LIVE accuracy (same 12h/AUTO_GATE_MIN_N bar as the auto-gate, reused
-# from AUTO_GATE_STATUS so gate and sizing always agree) to that assumed
-# payout gives a real per-tier Kelly fraction: positive only while the tier
-# is currently running hotter than its own historical/backtest rate, zero (no
-# stake) at or below it, since betting AT exactly the assumed market price has
-# zero edge by construction — this is deliberately not a floor-guaranteed
-# stake. Heavily damped (KELLY_FRACTIONAL_MULT) vs full Kelly, which at these
-# win rates implies absurd fractions (e.g. ~59% of bankroll for STRONG running
-# at 95%+) — same "far below full Kelly" philosophy as the original ladder,
-# see feedback_minimize_losses. Falls back to the static ladder above when
-# there isn't yet enough rolling sample (same insufficient-data case where the
-# auto-gate also declines to act).
 KELLY_FRACTIONAL_MULT = 0.08
 KELLY_MAX_STAKE_PCT = 0.05  # same hard cap as the old ladder's top rung
 
@@ -2245,7 +1747,6 @@ STAKE_SIZE_MULTIPLIER = 2.0
 
 def assumed_payout_for(label):
     """Assumed payout ratio b (profit per $1 staked if correct) for `label`,
-    e.g. b=0.20 means a correct $100 stake returns $20 profit ($120 back).
     Derived from the tier's own backtest_acc as a proxy for the live order
     price (1/price - 1) since there's no API to read the real one — see
     project memory's "Mechanism confirmed" note. None for an unknown tier."""
@@ -2313,35 +1814,6 @@ Z_KNOTS_120S = [
 # says not to do. Refit K as more (tau, bps, price) observations accumulate.
 MARKET_Z_CALIB = 0.68
 
-# Refit 2026-07-04 (evening): 110 fresh app screenshots (4 windows, taus
-# 2-293s, deltas -$56..+$58, Up tab throughout so both the favored side's
-# ask AND the losing side's price were observed). The single-K form was
-# hiding two opposite errors by move size: sub-4bps moves were OVERpriced
-# (the 2bps z-clamp forces p~0.59 where the market really sits ~0.50 —
-# five dead-even observations all priced 0.48-0.52) and 6-10bps moves were
-# badly UNDERpriced (model p~0.77-0.80 vs the market's real 0.86-0.96,
-# -10pp bias; the market's confidence keeps climbing 4->8bps where our
-# backtest z-curve plateaus). Fix: fit the MARKET's own z-curve directly,
-# piecewise-linear in bps, anchored at z(0)=0, clamped flat above 10bps
-# (no favored-side data beyond 9.2bps; the flat clamp matches the observed
-# dead-payout zone: big delta near expiry -> p ~0.95-0.99). Same
-# sqrt(120/tau) time scaling as before. Fit quality: mean |err| 8.1pp ->
-# 5.0pp on the 81 favored-side points, bias -1.4pp -> -0.3pp; validated
-# out-of-fit on the 21 losing-side points (4.4pp) and 5 dead-even points
-# (nails 0.50). Fit script: scratchpad fit_market_zcurve.py; raw points:
-# binance_screenshot_points.csv (same scratchpad), keep for future refits.
-# Refit 2026-07-05: +57 fresh points (11:40/11:45 IST Jul-5 windows, taus
-# 6-292s, deltas -$22..+$30, incl. losing-side and Orders-Not-Allowed
-# near-expiry rows) on top of the 07-04 110-point set -> 127 favored-side
-# fit rows. The Saturday Asia-morning tape prices 2-4bps moves MUCH more
-# confidently than Friday's US-evening tape did (a $14-20 move trades
-# 0.76-0.90 vs 0.55-0.65) — the 4bps knot jumps 0.45->1.11 and 2bps
-# 0.39->0.50; the 8-10bps clamp eases 1.62->1.56. Combined mae 6.0pp,
-# bias +0.2pp (old K=0.68 model: 9.8pp on the same rows). Known residuals:
-# regime variance between quiet-Asia and US-session tapes (single curve
-# averages them), and <45s bucket bias +6.6pp (sqrt(120/tau) overstates
-# certainty for small-bps near expiry — the app keeps paying ~2x the
-# model's payout there; conservative direction for displayed To Win).
 MARKET_Z_KNOTS = [
     (0.0, 0.0),
     (2.0, 0.5047),
@@ -2418,7 +1890,6 @@ def assumed_payout_for_time(abs_bps, seconds_remaining, fallback_label=None):
 def assumed_payout_for_time_legacy(abs_bps, seconds_remaining, fallback_label=None):
     """The pre-2026-07-04-refit calibration (single MARKET_Z_CALIB scalar on
     the backtest z-curve). Kept ONLY for the VALUE trigger: its 0.30 payout
-    target + 93.5%-WR backtest were validated against THIS model's numbers,
     and the refit moves payout estimates enough to materially change which
     retraces fire (the new curve needs a deeper retrace before showing
     >=30%). Do not silently re-point the trigger at the new curve — re-run
@@ -2469,7 +1940,6 @@ def stake_fraction(label, adx_value, abs_bps, when_utc=None, seconds_remaining=N
     is logged in).
 
     Payout cap (added 2026-07-05, "risk to reward too low" — the owner noticed
-    STRONG+ stakes showing $90 risked for $1-5 To Win): both the Kelly path
     and the static-ladder fallback size off assumed_payout_for(label), each
     tier's OWN flat backtest-implied breakeven payout — but the REAL
     time-aware market payout at the actual decision point (seconds_remaining
@@ -2477,7 +1947,6 @@ def stake_fraction(label, adx_value, abs_bps, when_utc=None, seconds_remaining=N
     thinner, most severely for STRONG (real ran ~half the flat number).
     Replayed against 207 real historical stakes: capping the final pct by
     min(1, real_payout/flat_payout) — never loosening, since real can only
-    shrink the ratio below 1 — cut real-$ losses ~38% ($619) and left VERY
     STRONG/EXTREME (whose real payout already exceeds the flat number)
     untouched. Applied as a final multiplier rather than inside
     kelly_fraction_for() so it also covers the static-ladder path, matching
@@ -2520,20 +1989,6 @@ def stake_fraction(label, adx_value, abs_bps, when_utc=None, seconds_remaining=N
         real_b = assumed_payout_for_time(abs_bps, seconds_remaining)
         if flat_b and real_b is not None and real_b < flat_b:
             pct = pct * (real_b / flat_b)
-        # Real-payout breakeven floor ("higher payout
-        # signals only" after 31 staked/28 correct (90.3%) still net -$126).
-        # The shrink above only ever downsizes a stake, never kills it, so a
-        # window whose REAL time-aware payout is genuinely thin (a move
-        # that's already mostly priced in by the time it fires) still gets
-        # staked at some reduced size. Root cause confirmed against a real
-        # screenshot: one STRONG window's real payout ran 0.065 against a
-        # flat-assumed 0.112 — its rolling live accuracy (92.3%, n=39)
-        # clears the FLAT breakeven (89.6%) but not a breakeven built off
-        # its own REAL payout (93.9%), i.e. it looks profitable on the
-        # backtest number and isn't on the number the market actually pays.
-        # Zero the stake outright (not a shrink) when rolling accuracy can't
-        # clear breakeven computed off THIS decision's real payout, same
-        # MIN_EDGE_MARGIN cushion as every other edge check in this file.
         if pct > 0 and real_b is not None and real_b > 0:
             st = AUTO_GATE_STATUS.get(label)
             if (st and st.get("n") is not None and st["n"] >= AUTO_GATE_MIN_N
@@ -2581,23 +2036,6 @@ def compute_retroactive_gated_stats(hours=None, return_map=False):
         params = {}
         cutoff_ts = None
         if hours is not None:
-            # Fetch an extra AUTO_GATE_LOOKBACK_HOURS of warm-up history
-            # beyond the requested window (added 2026-07-05, "but this was
-            # staked" — a window near the START of a narrow hours=N walk
-            # only had rolling_acc built from whatever tier_history the walk
-            # itself had accumulated so far, which is LESS than the live
-            # gate saw at that moment (get_rolling_tier_accuracy() always
-            # looks back a full 12h from the row's own decision time,
-            # regardless of how far back this query's own window starts).
-            # Found on a real case: the 12h "Recent" walk showed a STRONG
-            # window as retro-staked because its own n_prior was only 7
-            # (just under AUTO_GATE_MIN_N) that early into the walk, while
-            # the live monitor — and the unbounded hours=None walk, which
-            # has no such truncation — both correctly saw n=9/Kelly-zeroed
-            # from the fuller history and did NOT stake it. The extra buffer
-            # rows below are walked (so tier_history/gate_state warm up
-            # correctly) but never counted into stake_map/pct_map/stats —
-            # cutoff_ts gates the OUTPUT, not the walk itself.
             where_clause += " AND anchor >= now() - (%(hrs)s || ' hours')::interval"
             params["hrs"] = hours + AUTO_GATE_LOOKBACK_HOURS
             cutoff_ts = datetime.now(timezone.utc) - timedelta(hours=hours)
@@ -2640,20 +2078,6 @@ def compute_retroactive_gated_stats(hours=None, return_map=False):
     for (anchor, tier, bps_t3, bps_t2, decided_early, adx_unfav, adx_val, correct, retro_t2_defer,
          decided_at, expired_at, atr_bps, decision_trigger, real_stake_pct) in rows:
         is_decided = correct in ("CORRECT", "WRONG")
-        # Genuinely had money on it at the time ("still
-        # losing in $" on a 95.2%/21-staked card that was net -$14.96) —
-        # distinct from retro_stake_ok, which only asks "would today's rules
-        # stake this." A row can pass every current gate/filter and still
-        # have been sized to $0 live (Kelly-zeroed: rolling accuracy hadn't
-        # cleared its own breakeven at that exact moment) — real, not a
-        # display bug, but it means the "21 staked / 95.2%" headline was
-        # counting 14 zero-dollar windows alongside the 7 that actually had
-        # a stake, making the accuracy number look far more profitable than
-        # the $ figure below it could ever show. Used below to gate the
-        # STATS counts only — stake_map (which drives the table's "Staked
-        # only" filter and the "~$" retro-sizing display) is untouched, so
-        # a tier that's genuinely retro-eligible again after a gate
-        # recovers still shows correctly there.
         really_staked_live = real_stake_pct is not None and real_stake_pct > 0
         ny_tight = ny_open_tightening(anchor)
         # Use the SAME bps the real decision was actually made on — bps_T2
@@ -2691,16 +2115,6 @@ def compute_retroactive_gated_stats(hours=None, return_map=False):
         )
         non_gate_ok = (
             tier is not None and tier != "NONE" and tier not in NO_STAKE_TIERS
-            # WEAK-EDGE excluded from the shared retro/All-time counts
-            # ("I have disabled weak edge anyway, remove
-            # that trade") — this is a GLOBAL exclusion, not per-viewer: the
-            # All-time card is one shared computation written to the state
-            # file once, not recomputed per dashboard session, so there's no
-            # way to hide it only for opted-out viewers without a bigger
-            # per-user refactor. Only ever 1 trade ($5) has used this tier
-            # system-wide so far, so the impact on a second user (the one other
-            # opted-in user) is negligible today — revisit if WEAK-EDGE
-            # volume grows and this tradeoff stops being trivial.
             and tier != WEAK_EDGE_LABEL
             and not (tier not in ADX_UNFAVOURABLE_EXEMPT_TIERS and adx_unfav)
             and not (tier in LOW_ADX_ONLY_TIERS and adx_val is not None and adx_val >= LOW_ADX_ONLY_TIERS[tier])
@@ -2856,19 +2270,6 @@ def compute_retroactive_gated_stats(hours=None, return_map=False):
                 no_stake_wrong += 1
 
         if is_decided:
-            # Mirror get_rolling_tier_accuracy()'s ELIGIBLE filter exactly —
-            # the live gate/Kelly judge each tier only on windows that pass
-            # the non-gate checks (ADX-unfavourable, LOW_ADX_ONLY_TIERS,
-            # NY-open small-bps by bps_T3). Appending every decided window
-            # here (the original code) gave the retro walk a different —
-            # larger, dirtier — rolling population than the live pipeline
-            # uses: found 2026-07-04 when four really-staked, really-won
-            # STRONG windows (16:05-17:25 UTC) were retro-flagged NO-STAKE
-            # (unfiltered n=11, acc 90.9% < required bar) while the live
-            # monitor had correctly staked them (eligible n=6 < MIN_N ->
-            # static-ladder fallback, no bar applied). The dashboard's
-            # Recent card was summing the 16:00 STRONG loss but none of
-            # those wins — showing -$2.92 on a genuinely positive 12h.
             adx_max = LOW_ADX_ONLY_TIERS.get(tier)
             hist_eligible = (
                 (tier in ADX_UNFAVOURABLE_EXEMPT_TIERS or not adx_unfav)
@@ -3310,27 +2711,9 @@ def make_stake_decision(w, w_anchor, now, price, price_T, decision_bps, current_
         stake_fraction(label, current_adx, abs_bps, now, seconds_remaining)
         if label is not None else 0.0
     )
-    # Kelly sizing can legitimately size a tier down to zero even when
-    # should_stake() otherwise says yes (gate/ADX/NY checks all pass, but the
-    # tier isn't currently beating its own backtest-implied breakeven) —
-    # treat that the same as any other no-stake case downstream (cumulative
-    # stats, alerts, dashboard), not as a "$0 stake".
     kelly_zeroed = bool(w["stake_ok"]) and w["stake_pct"] <= 0.0
     if kelly_zeroed:
         w["stake_ok"] = False
-    # T+2(early)-STRONG disable ("analyse the losers and
-    # gate them, we need 96% accuracy to be profitable"). Loser analysis on
-    # all STRONG stakes: the T+2-exact early trigger runs 87.9% live
-    # (29/33correct pre-t2_backward_filter-scope, 11/13 post-shipping the
-    # filter on 2026-07-04 — the filter doesn't fix this path) vs 93.2% for
-    # the T+3/dwell paths (82/88) — at or below STRONG's own flat-assumed
-    # breakeven (~89-90%), and certainly below breakeven on its REAL payout
-    # (see the real-payout floor in stake_fraction()). t2_backward_filter
-    # already runs upstream of this call and still lets these through, so
-    # this is a separate, harder stop: STRONG no longer stakes on this
-    # specific trigger at all, only alerts. T+2-early stays live for other
-    # tiers (VERY STRONG/EXTREME too thin-sampled to judge; MODERATE/
-    # MODERATE-STRONG don't reach this path staked at all).
     t2_early_reason = None
     if (T2_EARLY_STRONG_DISABLED and w["stake_ok"] and label == "STRONG"
             and trigger_label == "T+2 (early)"):
@@ -3417,15 +2800,6 @@ def make_stake_decision(w, w_anchor, now, price, price_T, decision_bps, current_
         early_str = f" [EARLY @{trigger_label}]" if early else ""
         if w["stake_ok"]:
             stake_amt = w["stake_usdt"]
-            # Assumed total payout (stake + assumed profit) at this tier's
-            # backtest-accuracy-implied payout — NOT the real Binance fill
-            # (no API to read the live order price). Meant to be cross-
-            # checked against the app's own "To Win" figure before
-            # confirming: if the app's real number is meaningfully lower,
-            # the live price has already repriced past what this tier's
-            # edge justifies, and the trade should be skipped even though
-            # this alert says stake (see project memory 2026-07-03, a real
-            # $450 stake showing only a $4.40/0.98% payout on-screen).
             expected_to_win = stake_amt * (1 + w["assumed_payout"]) if w.get("assumed_payout") is not None else None
             to_win_str = f"${expected_to_win:.2f}" if expected_to_win is not None else "n/a"
             risk_line = (
@@ -3682,7 +3056,6 @@ def fire_fade_leg(w, w_anchor, now, price, price_T, bps_now, cheap_ask, expiry_t
     LOSING SIDE at `cheap_ask` and hold to expiry.
 
     Payout arithmetic is INVERTED relative to every other leg in this file: we
-    pay `cheap_ask` for a contract that settles at 1, so profit per $1 staked
     on a win is (1 - cheap_ask)/cheap_ask, e.g. ~5.7x at an ask of 0.15. That
     is what goes into assumed_payout, so the shared persistence and est-return
     maths downstream stay correct without special-casing.
@@ -3699,9 +3072,6 @@ def fire_fade_leg(w, w_anchor, now, price, price_T, bps_now, cheap_ask, expiry_t
     stake_usdt = round(BANKROLL_USDT * stake_pct, 2)
     stake_ok = True
     reason = None
-    # Same MIN_EXPECTED_RETURN_USDT backstop as the other legs. Effectively
-    # never binds for a fade (a $2 ticket at ~5.7x pays ~$11 expected on a
-    # win), kept so all four legs answer to one floor.
     if payout is not None:
         expected_profit = stake_usdt * payout
         if expected_profit < min_expected_return():
@@ -3844,9 +3214,7 @@ def check_late_trigger(w, w_anchor, now, price, price_T, expiry_time, current_ad
     LATE_WINDOW_START_SEC before expiry, keyed on the $ delta BAND
     [LATE_DELTA_MIN_USD, LATE_DELTA_MAX_USD] rather than a bps floor (see
     the constants' comment for the 2026-07-04 redesign: big deltas near
-    expiry pay $1-5 per $90 in the real app, the return lives in the small-
     delta band). Leaving the band in EITHER direction — collapsing below
-    $15 or blowing out past $20 — resets the hold timer. Own state keys
     (the dwell keys are only valid between T+2 and T+3)."""
     bps_now = (price - price_T) / price_T * 10000.0
     sign_now = 1 if bps_now > 0 else (-1 if bps_now < 0 else 0)
@@ -3934,12 +3302,6 @@ def main():
     value_leg_cumulative = get_late_leg_cumulative_stats(leg_type="VALUE")
     fade_leg_cumulative = get_late_leg_cumulative_stats(leg_type="FADE")
 
-    # Adaptive per-tier auto on/off gate — evaluate once before the loop
-    # starts so a fresh restart doesn't stake blind for up to 5 minutes.
-    # Restore enabled/disabled flags from the last state write FIRST (see
-    # restore_gate_enabled_from_state_file's docstring) so a restart can't
-    # silently un-disable a tier just because this instant's rolling sample
-    # is thin — refresh_auto_gates() then re-evaluates from that baseline.
     last_auto_gate_refresh = 0
     restore_gate_enabled_from_state_file()
     refresh_auto_gates()
@@ -4180,14 +3542,6 @@ def main():
                 decision_time = w_anchor + timedelta(minutes=DECISION_OFFSET_MIN)
                 expiry_time = w_anchor + timedelta(minutes=EXPIRY_OFFSET_MIN)
 
-                # Continuous live preview (added 2026-07-04, the owner: "get
-                # values continuously for open stake for to win, value and
-                # late"). Runs every poll tick for every active window,
-                # independent of whether/what has fired — a live snapshot of
-                # "what would this side pay right now" using the exact same
-                # calibrated time-aware model as the real triggers. Ephemeral
-                # (not persisted to Postgres, only the live JSON state) since
-                # it's meaningless once the window settles.
                 if w["status"] != "EXPIRED" and now < expiry_time:
                     live_bps_now = (price - price_T) / price_T * 10000.0
                     live_secs_remaining = (expiry_time - now).total_seconds()

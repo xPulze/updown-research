@@ -14,21 +14,16 @@ Replaces the fixed 4bps T3 move floor with a DYNAMIC, session-aware one:
   Weekend logic   day-type matched lookback: on Sat/Sun (UTC, same calendar as
                   dow_stake_ok) the last 3 WEEKEND days; on a weekday the last 3 WEEKDAYS.
   Velocity        live asset rules unchanged (BTC vel>=0 below 6bps, ETH vel>0).
-  Scoring         every primary (leg-0) T3 window, filled or not, $1 at the decision ask
                   with the bot fee formula (eth_t3_guard.ticket_pnl) — guard cohort shape.
                   Real primary fills have run AT OR ABOVE this replay (09-27: BTC real
-                  +0.115/ticket n=36, replay-real gap -0.10); the loser fills were
                   revision legs, which the first-principles gate no longer trades.
 
   Walk-forward 08-05..09-27 (thresholds rebuilt at every session boundary from prior
-  data only): BTC K=0.8 n=252 +$40.53 vs live 4bps n=162 +$23.17, both halves green;
-  ETH K=0.6-0.8 +$8-9 vs +$5.42 — marginal. Data after 2026-09-27 is out-of-sample.
 
   pm_t3_adaptive_analyser.py              recommend now -> state + history (cron */15)
   pm_t3_adaptive_analyser.py --backtest   walk-forward, all K in K_GRID, per session
 
 Output: reports/pm_t3_adaptive_state.json, reports/pm_t3_adaptive_history.jsonl
-LIVE since 2026-09-27: polymarket_updown_bot.t3_min_move_bps() reads assets.<A>.tables
 when polymarket_config `t3_adaptive_live` (BTC) / `ETH:t3_adaptive_live` = 1; stale
 (>45 min) / missing / flag off -> fixed 4bps. Guards untouched.
 """
@@ -87,7 +82,6 @@ def load(cur, asset):
 def _edge_stats(rs):
     """n, WR, avg ask, edge = WR - avg ask (price-adjusted, NO fee — context only),
     EV/ticket AFTER the bot fee and its SE. Verdicts use EV (2026-09-29): edge ignores
-    the ~7%*(1-ask) fee (~3pp at ask .55), so a fairly priced cell read as break-even
     when it loses (ETH study: follow side edge ~0, EV -0.01..-0.08)."""
     n = len(rs)
     if not n:
@@ -121,9 +115,7 @@ def lasttick_check(cur, asset, rows, now):
 
     Scored on EVERY in-band window of the 3-day lookback (ask LIVE[1]..LIVE[2], no
     move/velocity filter), not just the ~2/day the live gate trades: same mechanism,
-    ~25x the sample. PRICE-ADJUSTED — edge = WR - avg ask — because blocked windows
     trade cheaper (the market prices the reversal; 09-28 first read: blocked ask 0.457
-    vs kept 0.589), so raw WR overstates the gate. diff = edge(kept) - edge(blocked);
     z = diff / SE. The gate earns arming only when diff is clearly > 0 forward.
     Rows before the bot stamped `last_tick_bps` are rebuilt at decided_at (~T+187)
     and counted `rebuilt`; trust `stored` as they accumulate."""
@@ -172,16 +164,6 @@ def lasttick_check(cur, asset, rows, now):
             "stored": n_stored, "rebuilt": n_rebuilt, "missing": n_missing}
 
 
-# Cumulative FORWARD test of the last-tick gate (2026-09-29). The 3-day check above
-# caps n at ~145 (SE ~±9pp forever) and is re-read every 15 min — optional stopping.
-# This one never rolls: stored-only rows (bot-stamped last_tick_bps, nothing rebuilt)
-# from LT_FWD_EPOCH (latency + last-tick fixes live), in-band 0.35-0.68 at the
-# decision ask, tradeable book. Pre-registered looks on the FIRST N windows only, so
-# the verdict of a look is frozen once it is reached. Metric = EV after fee
-# (kept - blocked), switched from fee-less edge on 09-29 BEFORE the first look (n=60):
-#   look 1 at 400  (~6 days)  - detects a ~17pp diff at z>=3
-#   look 2 at 1100 (~17 days) - detects a ~10pp diff at z>=3
-# z>=3 (family-wise: last-tick + 5 Fill Δ ranges + K are all under test) -> ARM.
 LT_FWD_EPOCH = datetime(2026, 9, 28, 18, 15, tzinfo=timezone.utc)
 LT_LOOKS = (400, 1100)
 LT_Z_ARM = 3.0
@@ -406,11 +388,6 @@ def run_now():
         rows = load(cur, asset)
         rec = recommend(asset, rows, now)
         rec["fill_haircut"], rec["fill_haircut_n"] = measured_haircut(cur, asset, rows, now)
-        # both day-types, so a window that crosses into/out of the weekend between
-        # runs still finds its table. The bot reads THIS (t3_min_move_bps).
-        # The CURRENT session's threshold is frozen at the session start, exactly as
-        # backtest() computes it; recomputing intraday replayed worse (09-28: n=248
-        # +$37.91 vs frozen n=252 +$40.53). Other sessions refreeze once they start.
         t0 = session_start(now)
         rec["tables"] = {}
         for dt in ("weekday", "weekend"):

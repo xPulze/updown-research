@@ -26,8 +26,6 @@ def test_depth_cap_holds_stake_flat_past_the_book_limit():
 def test_min_stake_floor_below_divisor_threshold():
     stake, _, halt, _ = decide(3.0, 100.0, divisor=5.67, depth_cap=79.59,
                                 min_stake=1.0, dd_halt_units=6.80)
-    # bankroll has already fallen from a 100 peak, dd_units would be huge
-    # at the $1 floor stake -> this case must halt, not silently floor-stake
     assert halt
     assert stake == 0.0
 
@@ -42,8 +40,6 @@ def test_dd_halt_trips_at_1_5x_the_study_drawdown():
     assert new_peak == 500.0
     assert stake > 0
 
-    # peak 500, bankroll fallen to 60: stake=min(60/5.67,79.59)=10.58,
-    # dd=440, dd_units=440/10.58=41.6x -> way past 6.80x, must halt at $0
     stake2, _, halt2, reason2 = decide(60.0, 500.0, divisor=5.67,
                                         depth_cap=79.59, min_stake=1.0,
                                         dd_halt_units=6.80)
@@ -65,4 +61,4 @@ def test_zero_bankroll_no_stake_no_crash():
                                        depth_cap=79.59, min_stake=1.0,
                                        dd_halt_units=6.80)
     assert stake == 0.0
-    assert halt          # dd=100 against a $0 stake is inf -> halts, doesn't divide by zero
+    assert halt

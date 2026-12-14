@@ -51,13 +51,6 @@ STATE_DIR = "./reports"
 # horizon rather than hardcoded as "always 3 minutes".
 DECISION_FRACTION = 0.6
 
-# Tier floors (bps) x backtest accuracy at each horizon's decision point,
-# taken directly from predicted_10_15min_delay_calibration.xlsx
-# (h10_d6_tiers / h15_d9_tiers sheets). Same floor scheme (2/4/6/10/20/30) as
-# the 5-min monitor's TIERS list for cross-dashboard consistency. Where two
-# adjacent raw buckets inverted (noise, thin samples e.g. n=355-545), the
-# LOWER (more conservative) of the two accuracies was kept for the merged
-# floor rather than averaging or assuming monotonicity.
 TIERS_BY_HORIZON = {
     10: [
         (30.0, "EXTREME", 0.984),

@@ -179,7 +179,6 @@ class TickStudy:
             if p is None:result['reason']='probability_missing';return result
             cap,_=edge_cap(p,ask,policy,m.twap_quality,m.POLY_FEE_RATE,
                 max(.05,float(policy.get('shadow_min_edge',m.TWAP_EDGE_MIN_EDGE))),ceiling,.02 if enforced else 0.)
-            # $1 depth diagnostics; explicitly separate from bot's configured ticket.
             shares,spent,vwap,frac=m.sweep_ladder(asks,1.,cap)
             result.update(probability=p,cap=cap,one_dollar_vwap=vwap,one_dollar_fill_fraction=frac,
                 qualified=(frac or 0)>=.95,reason='pass' if (frac or 0)>=.95 else 'depth_thin',

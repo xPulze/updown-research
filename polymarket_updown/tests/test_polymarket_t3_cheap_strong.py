@@ -71,7 +71,6 @@ def test_extreme_is_excluded():
 
 
 def test_quote_fillable_at_cheap_ask():
-    # $1 at 0.51 wants ~2sh; 10sh at the quote is fillable.
     ok, frac = bot.t3_ask_fillable([(0.51, 10.0)], 1.0, 0.51)
     assert ok and frac >= 0.95
 

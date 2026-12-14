@@ -254,8 +254,6 @@ def cap_capital_to_wallet(wallet_usdc):
     if wallet < 0 or current <= wallet:
         return current, False
     capped = math.floor(wallet * CAPITAL_WALLET_FRACTION * 100.0) / 100.0
-    # capital_usd must stay positive; a sub-cent/empty wallet simply cannot
-    # provide a meaningful bankroll and stake affordability remains $0.
     if capped <= 0:
         return current, False
     set_config("capital_usd", capped)
@@ -310,10 +308,6 @@ ETH_BAND_REGIME_ARM_CHECKS = int(os.getenv("POLYMARKET_ETH_BAND_REGIME_ARM_CHECK
 ETH_BAND_REGIME_DISARM_CHECKS = int(os.getenv("POLYMARKET_ETH_BAND_REGIME_DISARM_CHECKS", "2"))
 ETH_BAND_REGIME_COOLDOWN_S = int(os.getenv("POLYMARKET_ETH_BAND_REGIME_COOLDOWN_S", "1800"))
 _BAND_REQUIRED_SCORE = {
-    # Retained-tape causal replay (2026-08-25): score>=2 plus the hard
-    # trend/feed/spread/shock veto retained all 6 eligible candidates (+$8.04).
-    # Scores 3/4 suppressed profitable candidates without enough observations
-    # to justify per-band tuning. Revisit once the collector has >=50 candidates.
     "swingband_21_25": 2, "swingband_25_30": 2,
     "swingband_30_40": 2, "swingband_40_50": 4,
 }
@@ -470,23 +464,6 @@ def eth_band_regime_allows(book):
     return bool(d["allowed"]), d["reason"]
 
 
-# ---------------------------------------------------------------------------
-# T3 CALENDAR GATE — no real T3 stake on Mon/Tue/Wed
-# ---------------------------------------------------------------------------
-# The skip set is supported for T3, but the 2026-08-02 cross-book audit found
-# the opposite direction for swingfade: its current fixed gate scored 6/9 on
-# Fri-Sun versus 3/7 Mon-Thu. Therefore this set is T3-only. Swingfade and the
-# other independent books must not inherit a calendar rule calibrated on T3.
-#
-# 2026-09-13: calendar OFF for both assets. The 2026-08-28 Mon/Tue/Wed skip was
-# calibrated on WEAK-heavy ask<=0.68 (that book loses weekdays). The live T3
-# book is now STRONG / MODERATE-STRONG at 0.50-0.68, and that cohort's weekday
-# tape is the edge (BTC Mon-Thu +$60.78 / n=96 vs Fri-Sun +$3.36 / n=15).
-# Skipping Mon-Tue-Wed zeroed the new book (replay n=0). Set e.g. 5,6 to skip
-# Sat/Sun only. UTC weekday(), Mon=0. Empty = no calendar veto.
-#
-# One set, one definition, read at module load. `POLYMARKET_T3_BOOK_SKIP_DOW` is
-# still honoured as the deprecated name so an existing deployment keeps working.
 PM_SKIP_DOW = frozenset(
     int(x) for x in os.getenv(
         "POLYMARKET_SKIP_DOW",
@@ -666,7 +643,6 @@ def crossbook_topup(book, wallet_usdc=None):
 
     Returns the amount moved (0.0 if none). Only LIVE books with a positive
     allocation draw: a retired book must stay retired — oppfade is sitting at
-    -$2.12 realized with cap 0 and must not be resurrected by the pool.
     """
     if CROSSBOOK_TOPUP_USD <= 0:
         return 0.0
@@ -709,12 +685,10 @@ def crossbook_topup(book, wallet_usdc=None):
 
 def wallet_stake_ladder(book, wallet_usdc):
     """$1 of stake per $10 of PM cash, floored, min $1 (2026-10-01: $30 -> $3,
-    $40 -> $4, and so on; drops back automatically as the wallet shrinks).
 
     Opt-in per book via `<book>_stake_ladder`=1. Replaces the flat
     `<book>_stake_usd` AND the env UNIFORM_STAKE_USD cap for that book, so the
     step-ups need no restart. `<book>_stake_ladder_step_usd` sets the $ of wallet
-    per $1 of stake (default 10); `<book>_stake_ladder_max_usd` is an optional
     ceiling (0 = none). Returns None when off or the wallet is unknown, so the
     caller keeps its flat stake."""
     if str(get_config(f"{book}_stake_ladder", "0")).lower() not in ("1", "true", "on"):
@@ -964,11 +938,6 @@ T2_PROBE_OFFSET_S = int(os.getenv("POLYMARKET_T2_PROBE_OFFSET_S", "0"))  # T+0 (
 T2_PROBE_PERSIST = os.getenv("POLYMARKET_T2_PROBE_PERSIST", "1") not in (
     "0", "false", "False", "")
 MIN_SHARES = 5.0        # (legacy) nominal share floor — no longer inflates sizing
-# Minimum ORDER VALUE we'll place (2026-07-13): honour the EXACT stake
-# fraction rather than inflating small stakes up to a 5-share ticket — a $1 / ~2sh
-# market order fills fine on PM (proven live). A stake below this is SKIPPED (not
-# rounded up), so the fraction is never violated upward. Lower it only if PM is
-# confirmed to accept smaller orders.
 MIN_ORDER_USD = float(os.getenv("POLYMARKET_MIN_ORDER_USD", "1.0"))
 # One flat ticket across every visible BTC/ETH book. This is a hard ceiling:
 # capital growth may never increase a qualifying order above one dollar.
@@ -978,11 +947,6 @@ TICK = 0.01             # orderPriceMinTickSize
 # --- Kelly / breakeven gate ---
 KELLY_FRACTION = float(os.getenv("POLYMARKET_KELLY_FRACTION", "0.25"))
 MIN_EDGE_MARGIN = float(os.getenv("POLYMARKET_MIN_EDGE_MARGIN", "0.03"))
-# Per-trade risk as a FRACTION of the (compounding) bankroll — replaces the old
-# fixed $ cap (removed 2026-07-10). Fractional-Kelly is taken up to this bound;
-# raise it to make stake size (and thus visible compounding) grow faster off a
-# small bankroll, at the cost of higher variance. NOTE: below ~$80 bankroll the
-# 5-share exchange minimum ($5*ask) still floors every stake regardless of this.
 STAKE_FRAC = float(os.getenv("POLYMARKET_STAKE_FRAC", "0.05"))
 # Back-compat only (no longer caps sizing): some displays/params still read it.
 _MAX_STAKE_ENV = os.getenv("POLYMARKET_MAX_STAKE_USD")
@@ -1003,16 +967,6 @@ MAX_STAKE_USD = float(_MAX_STAKE_ENV) if _MAX_STAKE_ENV else STAKE_FRAC * BANKRO
 #   P&L: BOTH books record NET OF the 0.07*p*(1-p) taker fee (both legs).
 TWO_BOOK = os.getenv("POLYMARKET_TWO_BOOK", "0").strip().lower() in (
     "1", "true", "yes", "on")
-# Books whose economics are a TAKER BUY HELD TO SETTLE: a win redeems on-chain at
-# $1/share (no exit fee), a loss goes to 0, and the taker fee is paid on the ENTRY
-# only. ONE list, used everywhere those economics are applied — fee-net P&L via
-# taker_pnl(), the on-chain redeem enqueue, and the exit accounting in close_leg.
-# It is a single list because every book has been added late and each time one of
-# the tuples was missed: oppfade (fixed 2026-07-21 — understated the cash loss by
-# the entry fee, ~6% of stake, DB $10.00 vs $10.63 actually debited) and swingfade
-# (fixed 2026-07-25 — same fee gap, AND it was never enqueued for redeem, so a
-# winning live leg relied entirely on Polymarket's auto_redeem_operator).
-# ADD ANY NEW HOLD-TO-SETTLE BOOK HERE, not at the call sites.
 TAKER_HOLD_BOOKS = ("t3", "flip", "oppfade", "swingfade",
                     "swingband_21_25", "swingband_25_30",
                     "swingband_30_40", "swingband_40_50", "twap_lock",
@@ -1033,13 +987,6 @@ FORCE_SHADOW = os.getenv("POLYMARKET_FORCE_SHADOW", "0").strip().lower() in (
 if FORCE_SHADOW:
     DRY_RUN = True
 
-# HARD SHADOW LOCK for non-BTC assets (2026-07-14): BTC goes live first;
-# every other asset (currently ETH) stays SHADOW regardless of the
-# `<ASSET>:live_mode` config or a dashboard go-live toggle, until that asset's
-# feed + go-live is explicitly approved. This is belt-and-suspenders over the
-# service env (POLYMARKET_FORCE_SHADOW) so a stray config row can never put
-# ETH into real orders. Lift per-asset by setting POLYMARKET_ALLOW_LIVE=1 in that
-# asset's own service unit.
 _ALLOW_NONBTC_LIVE = os.getenv("POLYMARKET_ALLOW_LIVE", "0").strip().lower() in (
     "1", "true", "yes", "on")
 if ASSET != "BTC" and not _ALLOW_NONBTC_LIVE:
@@ -1047,161 +994,27 @@ if ASSET != "BTC" and not _ALLOW_NONBTC_LIVE:
 
 T3_STAKE_FRAC = float(os.getenv("POLYMARKET_T3_STAKE_FRAC", "0.25"))    # compounded
 FADE_STAKE_FRAC = float(os.getenv("POLYMARKET_FADE_STAKE_FRAC", "0.125"))  # compounded
-# SEPARATE fade bankroll (2026-07-11): the fade now has its OWN capital that
-# COMPOUNDS off its own realized P&L, decoupled from the t3/main pool — so the
-# fade's total-loss variance can't touch the t3 bankroll and vice-versa. Sized at
-# FADE_STAKE_FRAC of the growing fade bankroll (12.5% ≈ half-Kelly at the reachable
-# opposite-ask band — captures most of the growth without the ruin risk of
-# over-betting a book whose losses are -100% of stake).
-# The dash-set bankroll (get_capital()) is the TOTAL; it is SPLIT across THREE
-# books by FADE_CAPITAL_SHARE + FLIP_CAPITAL_SHARE (2026-07-13: "the fattest
-# book we have is for flips — plug the third book and allocate 1/3 the capital to
-# each"). Default 1/3 fade, 1/3 flip, 1/3 t3 (the remainder). So a $300 dash
-# bankroll → t3 $100, fade $100, flip $100. (Was 2/3 t3, 1/3 fade before the flip
-# book was plugged in — t3's real sizing therefore drops from 2/3 to 1/3.)
-# DEFAULTS CORRECTED 2026-07-15 (caught it: "25% of 40 is 10", but the card
-# modelled $4.17). The 1/3-each defaults above are STALE — the shipped allocation is
-# 80/10/10 (flip 80 / fade 10 / t3 remainder 10, see
-# [[project_pm_book_recalibration_allocation]]), set as env on the BOT unit only.
-# The DASHBOARD unit sets nothing but DASH_PORT, so it fell back to these defaults
-# and ran the OLD 1/3 split: flip notional $16.67 vs the bot's $40, i.e. the card
-# modelled a $4.17 stake while the live book would place $10 — on the SAME card that
-# prints "cap $40" (published by the bot). Defaults now match the shipped split so a
-# process with no env is CORRECT rather than silently 2.4x light.
-# NOTE the env on the bot unit still wins; if you retune the split, set it on BOTH
-# units or neither, or the model and the live book diverge again.
-# FADE book share — RETIRED to 0.00 on 2026-07-20 (the whole bankroll goes to
-# the cheap-opp fade). The fade is the most-negative book on this market at every
-# route tested (taker -0.07(1-a) at cheap ask, maker 0/16, live -$105); it was already
-# scheduled to drop regardless of how the flip read landed.
 FADE_CAPITAL_SHARE = float(os.getenv("POLYMARKET_FADE_CAPITAL_SHARE", "0.0"))
 # T+3 share — now EXPLICIT and RETIRED to 0.00 (). It used to be the
 # remainder (1 - FADE - FLIP), which meant zeroing the other books would have silently
 # handed t3 the ENTIRE bankroll — the exact opposite of the instruction. Shares are now
 # independent and must be read as absolute fractions: oppfade 1.00, everything else 0.
 T3_CAPITAL_SHARE = float(os.getenv("POLYMARKET_T3_CAPITAL_SHARE", "0.0"))
-# FLIP book share — RETIRED to 0.00 on 2026-07-20 () after the pre-registered
-# OOS read (logs/re_flip_oos_read.log, cutoff 07-19). On the BTC-only line the staked
-# flip rule scored +0.6σ / n=17 / +$2.52 against a CONTROL (always-flip, no price
-# selection) of +0.8σ / n=80 — i.e. BELOW the zero-line — and the 0.40-0.60 band arm
-# was +0.1σ / -$1.79. Every strong number in that log is ETH, which is
-# Binance-fallback scored (~3s look-ahead) and unfundable. No BTC evidence of edge,
-# so the book stops carrying capital. The flip DETECTION path is untouched and MUST
-# stay on — _re_flip_shadow is what generates the cheap-opp fade's entries.
-# REVERT: POLYMARKET_FLIP_CAPITAL_SHARE=0.80 (and re-cut OPPFADE back to 0.70).
 FLIP_CAPITAL_SHARE = float(os.getenv("POLYMARKET_FLIP_CAPITAL_SHARE", "0.0"))
-# Per-flip stake as a fraction of the flip book's notional (mirrors the dashboard
-# shadow model's FLIP_STAKE_FRAC). Only used when the flip book is toggled LIVE
-# (`flip_live`) — a real BUY per qualifying flip sized off flip_capital(); the
-# flip book stays SHADOW (this is unused) by default.
-# STAKE RAISED 0.125 -> 0.25 on 2026-07-15 ("the only bread earner right now",
-# read off the flip card AFTER the 0.30 cap went in). Recording the counter-evidence,
-# because stake_frac only MULTIPLIES an edge — it never creates one:
-#   * The card's +$12.11 is the MODELLED book: 2 shadow legs (07-14 14:34 @0.28 and
-#     20:44 @0.23), both winners. It is not dollars — see
-#     [[feedback_pm_logged_stake_not_real_dollars]].
-#   * REAL flips, all 7 ever placed: -$0.80 (4W/3L). REAL flips passing the 0.30 cap:
-#     ONE trade (07-14 15:44 @0.30, $5) — a SETTLE_LOSS of -$5.25. So at this exact
-#     cap the live book's entire record is -$5.25 while the model shows +$12.11.
-#   * The +$12.11 only exists because the cap was set to 0.30 the same hour, off a
-#     7-cell sweep whose 0.30 row is n=2. Fitted number -> recommends strategy.
-# Modelled flip stake goes $5 -> $10/trade (0.25 x $40 notional); live would be
-# flip_base x 0.25 (~$13). All books are SHADOW today (flip_live=0), so no capital
-# moves. THE DANGEROUS STEP IS SWITCHING flip_live=1 — at that point this doubles
-# real exposure on a cohort with one real trade, which lost.
-# REVERT: POLYMARKET_FLIP_STAKE_FRAC=0.125 in the unit, or edit the default back.
 FLIP_STAKE_FRAC = float(os.getenv("POLYMARKET_FLIP_STAKE_FRAC", "0.25"))
-# CHEAP-OPP FADE book — SHADOW-ONLY (pre-registered 2026-07-16, frozen for a clean
-# OOS read by 2026-07-20; see [[project_pm_cheap_opp_fade_prereg]]). The dashboard
-# reads the frozen cohort from polymarket_updown_re_flip_shadow and, at the owner's
-# request (2026-07-17), sizes each shadow bet with the SAME 24h-daily-compounding
-# rule as the flip/fade books instead of the pre-reg's $1-flat. The ENTRY rule
-# (which windows qualify + win/loss) is untouched, so the frozen statistical read
-# — scripts/pm_cheap_opp_fade_oos.py, still $1-flat — is unaffected; only the
-# displayed stake/P&L compounds. Defaults give a $1 first-day bet (100×0.10×0.10)
-# for continuity with the pre-reg scale. Never risks real capital.
-# CAPITAL_SHARE 0.10 -> 0.70 (07-17, split with the band) -> 1.00 (2026-07-20:
-# "the entire cap is given to opp fade <= 0.16 ask"). This is now the ONLY book with
-# capital: t3 / fade / flip are all 0.00 and the [0.25,0.30] band is deleted. Sizing
-# is unrelated to the statistical read (scripts/pm_cheap_opp_fade_oos.py stays $1-flat
-# — only the SIZE compounds here, never the entry rule).
 OPPFADE_CAPITAL_SHARE = float(os.getenv("POLYMARKET_OPPFADE_CAPITAL_SHARE", "1.00"))
 OPPFADE_STAKE_FRAC = float(os.getenv("POLYMARKET_OPPFADE_STAKE_FRAC", "0.10"))
 # Fraction of the 00:00-UTC exchange capital that is USABLE for sizing (
 # 2026-07-22): we deploy 2/3 of the wallet and hold 1/3 back. The 10% stake frac
 # applies to this usable slice, so effective stake = daily_capital * 2/3 * 10%.
 OPPFADE_USABLE_FRAC = float(os.getenv("POLYMARKET_OPPFADE_USABLE_FRAC", "0.6667"))
-# Cohort qualify rule. 0.15 -> 0.16 on 2026-07-19, and on 07-20 the owner collapsed the
-# last 0.15 (the scorer) onto it: "remove all 0.15 and change it to 0.16, let us not
-# have confusion". ONE number across bot + dashboard + scorer — keep them in step.
-# The pre-registration ran at 0.15 and its verdict (p=0.02, n=67) is recorded in the
-# scorer's PROVENANCE docstring; 0.16 was picked after seeing the data and moves the
-# edge -0.3pp, so it is the operating rule, NOT the pre-registered one.
 OPPFADE_ASK_MAX = float(os.getenv("POLYMARKET_OPPFADE_ASK_MAX", "0.16"))
 # Forward shadow candidate armed 2026-08-02 after the first 74 settled shadow
 # entries: <=0.10 scored 1/32, while 0.10-0.16 inside 220-250s scored 4/18 and
 # stayed 2/9 in each chronological half. Strictly greater than the floor.
 OPPFADE_ASK_MIN = float(os.getenv("POLYMARKET_OPPFADE_ASK_MIN", "0.10"))
-# RETRY-ON-KILL limit (2026-07-21). A FAK kill is NOT a neutral miss: over
-# 176 cohort windows the killed cell wins 38.5% vs 16.4% for the cell that fills
-# — the exchange refuses us precisely when the reversal is real. So on a kill we
-# immediately re-fire ONCE at this wider limit.
-#   Why 0.20 and not the 0.25/0.35 the ask eventually reaches: the round trip is
-#   1.65s (15 live fills, range 1.55-1.79), so the retry lands ~3.3s after the
-#   signal. At <=3s the winner ask is a median 0.140 (5/5 still <=0.16); at 4-5s
-#   it is 0.170. The run to 0.29+ is a 13s+ phenomenon we never see. Sweeping the
-#   limit 0.18 -> 0.30 on the 3.3s book adds 7 windows and ZERO extra winners
-#   while the average fill worsens 3c — every cent above ~0.20 buys losers only.
-# RAISED 0.20 -> 0.23 (2026-07-21) after the FIRST retry ever fired died
-# anyway: 07-21 16:54, kill at cap 0.16, retry at 0.20 refused with the ask
-# already at 0.21 — and that window WON. The sweep above says +EV stops ~0.20,
-# but it measured the ask at 3.3s; a retry that arrives to find 0.21 has no
-# chance at 0.20, so the choice is 0.23 or no retry at all on a fast book.
-# WATCH THE EV BAR: a fill at 0.25 needs a 25% win rate to break even, above the
-# 17-20% the main cohort carries. It is only justified because the KILLED cell is
-# a different, better cohort (38.5% historically; 2 of 4 live kills won) — if
-# retry legs stop clearing ~25% they are pure leakage. retry_of_kill=TRUE keeps
-# them separable; never blend them into the +8.9pp read.
-#
-# 0.20 -> 0.23 -> 0.25 (2026-07-22). The 0.20 setting demonstrably cost a
-# winner: leg 26151 (07-21 16:54) was killed with the ask at 0.21 — short by ONE
-# CENT — and that window settled a WIN at 6.7x. Journal:
-#   "OPPFADE-RETRY ... kill@0.16 -> re-fire @0.20 (ask at kill 0.21) -> KILLED AGAIN"
-# Live retry population is still only n=3 (1 win), so 0.25 is a judgement call on a
-# documented near-miss, NOT a measured result. Score it via the pre-registration
-# below before moving it again.
-# Set to 0 (or <= OPPFADE_ASK_MAX) to disable the retry entirely.
-# NOT PRE-REGISTERED and NOT part of the validated +8.9pp cohort, which is defined
-# by ask<=0.16. Retry legs carry retry_of_kill=TRUE — every read of this book MUST
-# split on it or the two cohorts get silently blended.
 OPPFADE_RETRY_MAX = float(os.getenv("POLYMARKET_OPPFADE_RETRY_MAX", "0.25"))
 OPPFADE_ADX_ABS_MAX = float(os.getenv("POLYMARKET_OPPFADE_ADX_ABS_MAX", "3.5"))
-# --- ASYMMETRIC ADX-SLOPE GATE + FLAT-BAND + RETRACE CAP (2026-07-22) ---
-# adx_slope is the signed per-minute LSQ slope of ADX(7) across the window (see
-# adx_slope()). ADX is direction-agnostic strength, so its slope carries exactly one
-# bit: strengthening or exhausting. We BUY the opp side = a fade, so the two tails
-# mean OPPOSITE things and the old symmetric |slope| < 3.5 was wrong by construction
-# — it lumped the best cell in with the worst:
-#   steeply FALLING adx = the move that made our side cheap is dying -> fade works
-#                         (-3.35..-2.53 bucket: 38.5% WR, +$273 on flat $10)
-#   RISING adx          = move accelerating into settle -> cheap side stays cheap
-#                         (+1.57..+3.50: 7.7%/7.1% WR, -$59/-$78; largest avg peak
-#                          excursion 6.0bps — the acceleration showing up directly)
-# So: cap the TOP, leave the BOTTOM open (MIN keeps the old -3.5 as a sanity floor).
-# BTC, 192 shadow windows 07-12..07-22, one stake per window, flat $10, no fee:
-#   baseline |slope|<3.5              192 stakes  31 wins  16.1%  +$1050
-#   +slope<1.4, retrace<5.5           155         29       18.7%  +$1287
-#   +drop flat band |slope|<=0.5      126         26       20.6%  +$1360
-# CAVEATS, read before trusting these numbers:
-#  * IN-SAMPLE. 10 days, and the thresholds were drawn where THIS sample breaks.
-#    The asymmetry has a mechanism; 1.4 does not — it is a fitted boundary.
-#  * The FLAT BAND is the weakest of the three. Edge is NOT monotonic in slope
-#    (-0.49..+0.48 = 9.4% WR / -$103, but +0.51..+1.48 = 17.9% / +$118), and a hole
-#    punched in the middle of a distribution is the classic overfit shape. It is a
-#    32-row cell. Kept behind its own var so it can be switched off alone.
-#  * Set POLYMARKET_OPPFADE_ADX_FLAT_BAND=0 to disable the flat cut, or
-#    POLYMARKET_OPPFADE_ADX_SLOPE_MAX=3.5 to revert to the old symmetric gate.
-# JUDGE FORWARD on the shadow rows (adx_slope/retrace_frac are logged on every one).
 OPPFADE_ADX_SLOPE_MAX = float(os.getenv("POLYMARKET_OPPFADE_ADX_SLOPE_MAX", "1.4"))
 OPPFADE_ADX_SLOPE_MIN = float(os.getenv("POLYMARKET_OPPFADE_ADX_SLOPE_MIN",
                                         str(-OPPFADE_ADX_ABS_MAX)))
@@ -1210,103 +1023,23 @@ OPPFADE_ADX_FLAT_BAND = float(os.getenv("POLYMARKET_OPPFADE_ADX_FLAT_BAND", "0.5
 # retrace_frac cap. Median is 1.70 and p95 is 4.80, so 5.5 binds on ~3% of rows
 # (6 of 192, all losers) — near-inert by design, a tail guard not a selector.
 OPPFADE_RETRACE_MAX = float(os.getenv("POLYMARKET_OPPFADE_RETRACE_MAX", "5.5"))
-# --- LATE-WINDOW CUTOFF (2026-07-22): no stake in the last 35s ---
-# Win rate decays monotonically with elapsed time and the tail is where it goes
-# negative. Under the live gate, BTC+ETH shadow 07-12..07-22, flat $10:
-#   elapsed 3:30-3:44   7 stakes  28.6% WR   +$59
-#           3:45-3:59  32         25.0%     +$259
-#           4:00-4:14  80         12.5%     +$272
-#           4:15-4:29  92         10.9%     +$324
-#   > 4:25 (the cut)   26 stakes   7.7% WR   -$86   (BTC 12: 8.3%/-$29; ETH 14: 7.1%/-$57)
-# 4:25 is where the DISCARDED bucket turns negative — earlier cutoffs keep a higher
-# WR but throw away real money (a 4:00 cut discards +$626). The decay is gradual, so
-# this is a tail cut, not a cliff: it buys +$86 for 26 fewer stakes and 2 winners.
-# Independent support: the Binance monitor disables at 35s left on a decisive move —
-# same 35s tail, arrived at separately. n=26 in the cut bucket, so this is thin;
-# both assets agree on the sign, which is the reason to take it.
 OPPFADE_MIN_ELAPSED_S = int(os.getenv("POLYMARKET_OPPFADE_MIN_ELAPSED_S", "220"))
 OPPFADE_MAX_ELAPSED_S = int(os.getenv("POLYMARKET_OPPFADE_MAX_ELAPSED_S", "245"))
 
 
-# =====================================================================
-# SWINGFADE — the swing-gated cheap-side book (2026-07-23)
-# =====================================================================
-# A SEPARATE staking category from `oppfade`, not a re-tune of it. Same primitive
-# (buy the cheap side, hold to settle) but a different entry rule, a different ask
-# cap and its own sizing ceiling, so the two must never be blended in any read.
-#
-# Entry rule = the six filters the owner applied to reports/pm_leg1_anytime_dedup.xlsx,
-# scored on 3,193 BTC windows 07-11..07-23 (leg-1 only, no second leg):
-#     elapsed 120-220s · ask 0.03-0.235 · crossings-of-open != 2
-#     · up_excursion <= 8bps · dn_excursion <= 8bps · |adx_slope| <= 5
-# n=520 at ask<=0.30 -> WR 28.7%, +$922 flat-$10. Restricted to ask<=0.235 (so a
-# $50 order survives the 0.25 FAK cap) n=135, WR 21.5%, mean ask 0.164, 100% fill.
-#
-# *** PROVENANCE — READ BEFORE TRUSTING ANY NUMBER FROM THIS BOOK ***
-# Every threshold above was chosen AFTER looking at these same 3,193 windows, in a
-# spreadsheet, by eye. There is NO out-of-sample test and NO independent test set:
-# ETH cannot serve as one because our ETH feed is Binance while PM settles on
-# Chainlink (see feedback_never_analyse_eth). The strongest single filter is the
-# elapsed band, which on its own is +$444 of the +$922 on 2.8x the trades; the
-# crossings!=2 cut is a 69-trade cell whose neighbours (0,1,3) flip sign, i.e. it
-# has no monotone shape and is most likely noise — it is kept because the owner chose
-# it deliberately, behind its own var so it can be switched off alone.
-# THIS BOOK IS A FORWARD TEST, NOT A VALIDATED EDGE. Judge it on rows written
-# from 2026-07-23 onward and nothing earlier.
-# Live forward rule tightened 2026-08-09: keep the asymmetric cheap-token payoff,
-# but do not fund the 0.21-0.235 tail.  The gate and the FAK limit intentionally
-# share this value, so a qualifying quote cannot execute outside the scored band.
 SWINGFADE_ASK_MAX = float(os.getenv("POLYMARKET_SWINGFADE_ASK_MAX", "0.21"))
-# Ask floor 0.15 both assets (2026-09-13). BTC: live era 4/7 +$15.95 at
-# >=0.15 vs 0/12 -$12.76 below. ETH epoch tape inverts the old 0.03 collector:
-# 0.03-0.08 is two 15:1 lottery wins hiding the dump; 0.08-0.15 is 0/12;
-# 0.15-0.21 is the book (11 trades, +$21.70 modelled). ETH live took the
-# 0.05-0.12 half and lost. Do not reopen 0.03-0.12.
 SWINGFADE_ASK_MIN = float(os.getenv("POLYMARKET_SWINGFADE_ASK_MIN", "0.15"))
 # One FAK, no retry/refill. Pin to the live CLOB touch (see fade_place).
 # A killed order stays NO_FILL and a partial fill is kept as-is.
 SWINGFADE_RETRY_MAX = SWINGFADE_ASK_MAX
-# The leak is FAK-at-band-ceiling eating dumped rungs, not the hold-to-settle
-# exit. ETH live quoted 0.12 and filled 0.17 on the only winner — that walk
-# turned the 6 live tickets from +$1.96 at quote to -$0.49. Same touch+1c
-# pin as BTC. Rollback: POLYMARKET_FADE_PIN_TOUCH=0.
 FADE_PIN_TOUCH = os.getenv(
     "POLYMARKET_FADE_PIN_TOUCH", "1",
 ).strip().lower() not in ("0", "false", "no", "off", "")
 FADE_TOUCH_PAYUP = float(os.getenv("POLYMARKET_FADE_TOUCH_PAYUP", "0.01"))
-# 200, not 180. On $1 tickets, 180-199s is the first-flip dump: post-08-15 that
-# bucket is 0/8 and -$8.46. 200-220s keeps the convex 0.15-0.21 winners
-# (5-7, +$14.66). The RE window still opens at ~181s; we just do not stake the
-# first 19s of it. Rollback: POLYMARKET_SWINGFADE_ELAPSED_MIN=180.
-# WHAT THIS COSTS: of the 135 filtered backtest entries, 72 (53%) fall at 120-179s
-# and are NOT reachable today. Splitting them:
-#     120-179s : n=72  WR 18.1%  +$93   (mean ask 0.181)
-#     180-220s : n=63  WR 25.4%  +$593  (mean ask 0.145)
-# The reachable half is the stronger one and carries 86% of the P&L, so nothing
-# important is lost — but do NOT read that as the rule being validated at 180+;
-# the split was seen after the fact. To reach 120-179s the gate has to be wired
-# into _t2_probe as well (it runs 0-179s and already has ask_up/ask_down; the
-# excursion and adx inputs are sampled from window open so they are available
-# there too). That is a separate change, deliberately not made blind.
-# ETH retained-tape review 2026-08-30: narrow the shadow collector to 200-205s
-# (6 settled fires, 3-3, 50.0% WR, +$22.39 fee-adjusted model P&L at $1).
-# BTC historical real-trade review 2026-08-30: use 201-206s (11 settled real
-# fires, 4-7, 36.4% WR, +$9.83 fee-adjusted P&L normalized to $1). This timing
-# pocket did not reproduce in the smaller shadow cohort, so keep monitoring it.
-# BTC LIVE 2026-09-17: elapsed 200-215 via systemd drop-in
-# polymarket-updown-bot.service.d/31-swingfade-elapsed.conf (code default
-# below is still 201-206 for rollback). Shadow replay of swingfade_ok on
-# re_flip_shadow, $1 HTS: 201-206 cal n=4 +$2.43 / post-restart n=0;
-# 200-215 cal n=9 +$9.27, chrono H1+$6.84/H2+$6.14, post-restart picks the
-# t=208s ask-0.21 winner. ETH MUST stay 200-205 — widening 200-220 decays
-# H2 and ETH's one live fire was NO_FILL, not a clock miss.
-# See reports/PM_LIVE_GATES_2026-09-17.md.
 SWINGFADE_ELAPSED_MIN = int(os.getenv(
     "POLYMARKET_SWINGFADE_ELAPSED_MIN", "201" if ASSET == "BTC" else "200"))
 SWINGFADE_ELAPSED_MAX = int(os.getenv(
     "POLYMARKET_SWINGFADE_ELAPSED_MAX", "206" if ASSET == "BTC" else "205"))
-# BTC $1 tickets with a pre-band min ask >=0.08 were 6-12 and +$15.54.
-# ETH first-fires have no such signature and the floor empties the book; off.
 SWINGFADE_MIN_PRE_ASK = float(os.getenv(
     "POLYMARKET_SWINGFADE_MIN_PRE_ASK", "0.08" if ASSET == "BTC" else "0"))
 # BTC's symmetric 8bps excursion cap was selected on the BTC basis sheet.  It
@@ -1316,31 +1049,6 @@ SWINGFADE_MIN_PRE_ASK = float(os.getenv(
 # the independently selected excursion fields in ETH SWINGBAND_SPECS remain on.
 SWINGFADE_EXC_MAX = float(os.getenv(
     "POLYMARKET_SWINGFADE_EXC_MAX", "8.0" if ASSET == "BTC" else "0.0"))
-# --- FIRST-TOUCH condition (retired 2026-08-08) -----------------------------
-# The basis sheet's "elapsed 120-220s" was NEVER a time filter. Its rows are the
-# FIRST tick in the window whose cheap ask <= 0.30, one per window, so keeping the
-# 120-220s ones ALSO requires that no cheap ask existed BEFORE the band. The live
-# gate only ever asked "is the ask in band now", which is a 17.4x larger and
-# completely different population — that gap, not any filter, is why the book was
-# staked at a measured 21.5-25.4% WR and has traded at ~12%.
-# Reconstructed on re_flip_shadow through this same swingfade_ok(), settled on
-# Chainlink, one row per window, day-clustered:
-#     FIRST-TOUCH ON   IS n=7  WR 57.1%  | OOS n=10 WR 50.0% | ALL n=17 WR 52.9%
-#     FIRST-TOUCH OFF  IS n=41 WR 14.6%  | OOS n=17 WR  5.9% | ALL n=58 WR 12.1%
-# against a ~17% breakeven. ALL t=1.98, binomial p=0.0006; the OFF side is what the
-# book has actually been trading. Edge is monotone in the ceiling (0.20 -> +8.5pp,
-# 0.25 -> +13.0pp, 0.30 -> +36.4pp), flat in the density floor, and beats
-# same-keep-rate control cuts on ask (+12.0pp), adverse (+6.6pp) and elapsed (+0.6pp),
-# so it is not a proxy for any of them. See project_swingfade_basis_reconciliation.
-# *** n=17 total / n=10 OOS. This is NOT a validated edge — it is the ONE condition
-# that survived reconciling the basis, and it holds its sign out of sample, which
-# the basis never did. The case for arming it rests at least as much on the OFF side
-# being clearly -EV as on the ON side being +EV. Judge at n>=60. ***
-# Corrected, coverage-safe replay through 2026-08-08 reversed the original read:
-# the actually observable first-touch cohort was 1/4, while FIRST-TOUCH OFF scored
-# 19/86 before 08-02 and 4/16 forward against ~18% breakeven.  The old 17-row/52.9%
-# result was dominated by pre-band coverage holes.  Default OFF; a config value can
-# still restore it for research, but production deliberately sets that value to 0.
 SWINGFADE_FIRST_TOUCH_CEIL = float(
     os.getenv("POLYMARKET_SWINGFADE_FIRST_TOUCH_CEIL", "0"))        # 0 disables
 # Guard against re-importing the basis's OWN fatal bug: it read "no cheap tick before
@@ -1350,27 +1058,6 @@ SWINGFADE_FIRST_TOUCH_CEIL = float(
 # fail closed. _t2_probe runs from T+0 while flat, so a normal window sees ~60.
 SWINGFADE_FIRST_TOUCH_MIN_TICKS = int(
     os.getenv("POLYMARKET_SWINGFADE_FIRST_TOUCH_MIN_TICKS", "20"))
-# --- ADVERSE-ONLY excursion cap (2026-07-28, DEFAULT OFF) --------------
-# The 8bps cap above is SYMMETRIC: it applies the same number to the excursion
-# running AGAINST the side we buy and to the earlier swing the other way. Measured
-# 2026-07-28 on 4,456 BTC windows those two legs behave oppositely — WR falls
-# monotonically with the ADVERSE excursion (37.1% at <2bps -> 9.0% at 12-20bps) and
-# RISES with the opposite one (21.9% -> 29.0%) — so one number cannot be right for
-# both. On the 108 armed shadow windows (all other live filters on), replacing the
-# symmetric cap with `adverse <= 4` moves WR 26.4% -> 29.7% and edge-over-breakeven
-# +7.5pp -> +10.6pp while keeping 69% of fires; the opposite leg is inert (opp<=4/6/8
-# all score the same as no gate). Controls: a same-keep-rate ask cut gets only
-# +3.6pp, corr(adverse, ask) is just -0.35, and the second half of the sample is the
-# stronger one. See [[project_pm_swingfade_excursion_axis]].
-# *** THIS THRESHOLD WAS CHOSEN IN-SAMPLE over ~10 variants on n=108. It is NOT a
-# validated edge. On the 19 real staked legs it would have blocked 4 — all losers,
-# saving $41.28 of the -$108.48 — but a random 4-window block hits only losers 35%
-# of the time, so that is support, not proof. ***
-# 0 (default) = OFF, symmetric cap only. Dash config `swingfade_adverse_max` wins
-# over the env var and is read every tick, so it is reversible with no restart.
-# Tightened 4 -> 2 on 2026-08-08. With first-touch removed, adverse<=2 scored
-# 7/24 historically and 3/6 forward versus ~18-20% breakeven; the 2-4bps remainder
-# decayed to 1/10 forward. Dashboard config remains the runtime source of truth.
 SWINGFADE_ADVERSE_MAX = float(os.getenv("POLYMARKET_SWINGFADE_ADVERSE_MAX", "2"))
 SWINGFADE_ADX_ABS = float(os.getenv("POLYMARKET_SWINGFADE_ADX_ABS", "5.0"))
 # Crossing counts to REFUSE, comma-separated. the owner's spreadsheet unticked 2.
@@ -1380,39 +1067,11 @@ SWINGFADE_CROSS_EXCLUDE = frozenset(
     if x.strip().isdigit())
 SWINGFADE_USABLE_FRAC = float(os.getenv("POLYMARKET_SWINGFADE_USABLE_FRAC", str(2/3)))
 SWINGFADE_STAKE_FRAC = float(os.getenv("POLYMARKET_SWINGFADE_STAKE_FRAC", "0.10"))
-# HARD per-trade ceiling. The 07-19 depth probe puts median size at the touch at
-# ~$16 and only 77% of windows fully fillable at $50 — above that the sweep walks
-# the book faster than the edge can pay for. Sizing is bank x 2/3 x 10% = bank/15,
-# which survived 2,000 order-reshuffles at 0% ruin; bank/9 blew up to -99%.
 SWINGFADE_STAKE_CEIL = float(os.getenv("POLYMARKET_SWINGFADE_STAKE_CEIL", "50"))
 
-# --- PRICE-BAND SWING SHADOW BOOKS (2026-08-02) ----------------------------
-# Four price-band books above Swing Fade's hard 0.21 cap. They began as
-# forward-only research books, but each now has an independent dashboard LIVE
-# switch. The gates were shortlisted on the 07-24..08-01
-# 2,592-window sample. Bounds are non-overlapping: existing swingfade owns <=0.21;
-# each band
-# owns (lo, hi].  A shared per-window latch permits at most one of these four books
-# to fire, preventing a falling ask from stacking correlated tickets in several
-# bands.  On a single tick specs are evaluated cheapest-first.
-# ETH is an all-shadow parity run whose other modelled entries are $1 tickets.
-# Keep its band books on that same notional so the combined shadow P&L is an
-# apples-to-apples strategy total. BTC retains the original $10 forward-test
-# notional unless explicitly overridden.
 SWINGBAND_SHADOW_STAKE_USD = min(float(os.getenv(
     "POLYMARKET_SWINGBAND_SHADOW_STAKE_USD", str(UNIFORM_STAKE_USD))),
     UNIFORM_STAKE_USD)
-# ETH band specs (2026-08-19 oracle) are NOT BTC's. Replay of 2,417 settled
-# ETH flip rows, first-match per window, $1 fee model, both chronological
-# halves green:
-#   21-25  190-210s  0.5<|slope|<=2          n=32 12-20 +$17.26
-#   25-30  190-200s  0.5<|slope|<=2          n=28 12-16 +$12.27
-#   30-40  200-210s  1<|slope|<=2 and slope<=0 (weakening)  n=36 21-15 +$20.90
-#   40-50  190-210s  slope<=0, |slope|<=8, other<=8        n=20 12-8  +$5.64
-# Shared cheapest-first latch of those four: n=89-class portfolio, both halves
-# green. BTC 21-25 t1 cut 210 -> 205 on 2026-09-13: epoch first-fire 200-205s
-# is 4/4-class +$9.22, 206-210s is 1/5 -$1.27. ETH 21-25 stays 190-210 (and
-# remains SHADOW — 0/4 this epoch).
 SWINGBAND_SPECS = (
     dict(book="swingband_21_25", lo=0.21, hi=0.25,
          t0=(200 if ASSET == "BTC" else 190),
@@ -1500,20 +1159,6 @@ def swingband_shadow_match(*, elapsed_s, ask, adx_slope, crossings,
                 continue
         return spec
     return None
-# --- STAKE FLOOR + COMPOUNDING GATE (2026-07-26) -----------------------
-# The book bets a FLAT $10 ticket and does NOT compound until it has grown past
-# its own seed capital. Two reasons this is not the plain % sizer:
-#   1. bank x 2/3 x 10% on a $57 daily cap prints a $3.80 ticket — too small to
-#      pay for PM's 7% fee plus the touch spread, so the book bleeds on size
-#      alone regardless of whether the entry rule has edge.
-#   2. compounding a balance that is still UNDER its seed is compounding a
-#      drawdown: it shrinks stake exactly when the book needs to earn back, and
-#      the recovery becomes arithmetically impossible.
-# So: below the seed the stake is PINNED at the floor (never the formula, even
-# if the formula would pay more); at or above it the daily 00:00-UTC snapshot
-# compounds normally under the capacity ceiling. The gate reads the DAILY-LOCKED
-# capital, never the live balance, so the stake steps at midnight and holds all
-# day — an intraday deposit or drawdown cannot resize a ticket mid-window.
 SWINGFADE_MIN_STAKE = min(float(os.getenv(
     "POLYMARKET_SWINGFADE_MIN_STAKE", str(UNIFORM_STAKE_USD))),
     UNIFORM_STAKE_USD)
@@ -1534,12 +1179,6 @@ def swingfade_stake_for(cap):
 # Compatibility field for the dashboard/API. This is deliberately not configurable:
 # a stale POLYMARKET_SWINGFADE_REFILL=1 must never reopen the second-order path.
 SWINGFADE_REFILL = False
-# FILLABLE-DELTA cap (2026-07-24, applied by request). Fire only when
-# (flip-side taker depth - opp-side taker depth) < this cap; blank depth = 0. NOTE:
-# on the 64-fire in-sample set this delta had NO signature (AUC ~0.50) and net WR
-# fell 25.0%->22.9% once winners removed were counted — objection logged; kept
-# config-settable (`swingfade_fill_delta_max`, read every tick) so it is reversible
-# with no restart. <=0 disables it.
 SWINGFADE_FILL_DELTA_MAX = float(
     os.getenv("POLYMARKET_SWINGFADE_FILL_DELTA_MAX", "1000"))
 
@@ -1717,9 +1356,7 @@ def t3_ask_fillable(asks, stake_usd, best_ask, min_frac=None):
     """True iff a FAK of `stake_usd` fills `min_frac` at the quoted ask, no pay-up.
 
     The 0.90 continuation book often shows hundreds of shares a few cents up the
-    ladder that never rest at the touch; a $1 ticket then prints fill_frac=0
     against thousands of shares 'at quote' once the sweep's cap is 0.99. Live
-    $1 T3 fills in 0.50-0.68 cleared 100% at the quote (ETH depth 20-50sh, BTC
     cheap ~185sh vs ~2sh wanted). Callers must skip when this is False rather
     than walking toward 0.90 to manufacture a fill.
     """
@@ -1880,25 +1517,6 @@ OPPFADE_ADX_SQL_PARAMS = {"adxmax": OPPFADE_ADX_SLOPE_MAX,
                           "minelapsed": OPPFADE_MIN_ELAPSED_S,
                           "maxelapsed": OPPFADE_MAX_ELAPSED_S}
 OPPFADE_FREEZE_UTC = os.getenv("POLYMARKET_OPPFADE_FREEZE_UTC", "2026-07-16 12:00:00+00")
-# --- RULE D: prune by (T+3 ORIGIN tier -> MATURED flip tier) — 2026-07-21 ---
-# LOG-ONLY BY DEFAULT ("0"). Set POLYMARKET_OPPFADE_PRUNE_D=1 to ENFORCE, but only
-# after the logged counterfactual shows the improvement forward. Every shadow row
-# carries d_prune either way, so the A/B is readable straight from the table.
-#
-# D drops a would-be entry when EITHER:
-#   (a) the move MATURED to STRONG / MODERATE-STRONG  — already the live gate. With
-#       <1min to settle a strong move does not reverse, so the flip holds and our
-#       fade loses: 1-for-14 (MOD-STRONG) and 0-for-8 (STRONG) historically.
-#   (b) the T+3 signal was WEAK/<2bps AND it STILL reads <2bps at the qualifying
-#       ask — a never-developed noise crossing. 30 windows, 4 wins (13.3%) at the
-#       most EXPENSIVE mean ask in the book (0.130): full price for a coin flip.
-# Historical read (BTC, ask<=0.16, |adx_slope|<3.5, one bet/window, $1 flat):
-#   live gate  n=178 16.9% +5.8pp p=0.013 $0.599/window
-#   rule D     n=157 17.8% +7.2pp p=0.005 $0.748/window   (OOS 18.4% -> 20.0%)
-# (b) is the ONLY behavioural change vs today's gate; it is an in-sample cut on the
-# same sample that produced the pre-registered p=0.02, which is exactly why it
-# ships OFF. On 07-21 it would have skipped 2 real losers (-$12.52 of -$92.94) and
-# forfeited 1 modelled winner that was a NO_FILL, i.e. cost nothing real.
 OPPFADE_PRUNE_D = os.getenv("POLYMARKET_OPPFADE_PRUNE_D", "0") == "1"
 D_STRONG_TIERS = ("STRONG", "MODERATE-STRONG")
 
@@ -1918,97 +1536,14 @@ def _oppfade_prune_d(w, label):
     if orig_weak and label == "<2bps":
         return True, f"origin {t3_tier or '<2bps'} -> still <2bps"
     return False, ""
-# Per-entry stake cap as a fraction of the daily-locked oppfade base. The book now
-# holds the WHOLE bankroll, so STAKE_FRAC 0.10 is the only thing bounding a single
-# longshot ticket; keep it small — this cohort's edge is a ~19% win rate on ~0.10
-# tokens, i.e. 4 losers in 5 is the NORMAL path and the bankroll has to survive it.
-# OPP-BUY [0.25,0.30] BAND — DELETED 2026-07-20 ("remove the .25 to .3 band
-# completely"). It was a forward test frozen 07-17 at +1.66σ in-sample, under the
-# 2.57σ null bar, and never validated. Its shadow rows stay in
-# polymarket_updown_re_flip_shadow (the table logs every flip regardless of book), so
-# the arm can be re-scored later from history without re-adding code.
-# LIVE FLIP STAKE GATE (2026-07-13, enforcing validated research into prod).
-# The flip book only carries edge on a CHEAP ask (R:R — a cheap flip token pays
-# >1:1, clearing break-even even at coin-flip accuracy) that has FULLY CROSSED the
-# window open (retrace_frac >= 1.0 = a DEVELOPED reversal, not a ~0bps noise
-# crossing priced ~0.50). Ask-cap sweep ([[project_pm_re_flip_edge]]): <=0.50 ->
-# +0.53/$1 (100% WR); the 0.55-0.65 band ZEROES the edge. These constants MIRROR
-# the dashboard/analyzer STAKED cohort (FLIP_STAKE_MAX_ASK / FLIP_RETRACE_LO) so
-# LIVE execution finally matches the shipped research model. Until now the cap
-# lived ONLY in tooling, so the live book staked 0.51/0.62 near-coin-flips — the
-# real 07-13 losers 5918 (@0.62) / 5925 (@0.51). A pure TIGHTENING: can only
-# reduce staked flips (fewer losers), never open a new one.
-#
-# CAP TIGHTENED 0.50 -> 0.30 on 2026-07-15 (the owner's explicit call, "irrespective").
-# RECORDING THE EVIDENCE HONESTLY, because it does not support the number:
-#   Cap sweep on the flip cohort (BTC, all history):
-#     cap  legs   WR     priced  edge     z      P&L
-#     0.50   23  43.5%   0.438   -0.3pp  -0.03  +$1.15   <- the only row with a sample
-#     0.45   10  20.0%   0.365  -16.5pp  -1.10  -$5.25
-#     0.40    7  28.6%   0.331   -4.6pp  -0.26  +$1.24
-#     0.35    4  50.0%   0.290  +21.0pp  +0.93  +$7.75
-#     0.30    2 100.0%   0.255  +74.5pp  +2.42  +$12.11  <- TWO TRADES, both won
-#   The 0.30 row is n=2 (07-14 14:34 @0.28 and 07-14 20:44 @0.23). The sweep is a
-#   7-cell grid; per the null sim in [[project_pm_cheap_ask_006_prereg]] a grid that
-#   size manufactures a beautiful winner on coin-flip data every run. P&L is also
-#   non-monotone (0.45 loses, 0.40 gains, 0.35 gains) — the signature of noise, not
-#   a threshold. This cap is a JUDGEMENT CALL, not a validated result.
-# IT CANNOT BE VALIDATED, EVER, ON HISTORY: PM DELISTS the 5-min markets within ~1h
-#   of resolution (gamma-api returns [] for any window >1h old — verified 07-15), so
-#   the only book history that will ever exist is what we logged live: 3.31 days.
-#   Forward rate at cap 0.30 is 0.60 trades/day => n=100 takes ~165 days.
-# LIVE IMPACT: this also gates the LIVE flip book (bot :2861). All books are shadow
-#   today (t3_live/fade_live/flip_live = 0), so the effect now is on the modelled
-#   card only — but if flip_live is ever switched on, staking drops ~13/day -> 0.6/day.
-# REVERT: POLYMARKET_FLIP_STAKE_MAX_ASK=0.50 in the unit, or edit the default back.
 FLIP_STAKE_MAX_ASK = float(os.getenv("POLYMARKET_FLIP_STAKE_MAX_ASK", "0.30"))
 FLIP_RETRACE_LO = float(os.getenv("POLYMARKET_FLIP_RETRACE_LO", "1.0"))
-# FLIP ADX-BAND GATE — DISABLED 2026-07-15 (). Default LO=HI=0 => gate off.
-#
-# Shipped 07-14 on a BIMODAL read of re_flip_shadow: quiet (ADX<25 → 75.9% WR) and
-# strong-trend (ADX≥50 → 82.4% WR) both win, 25–50 middle a coin-flip dead zone
-# (48.7%). Re-measured 07-15 — the evidence does not survive:
-#   * The bimodal shape DECAYED: on the staked cohort the gate governs (ask<=0.50,
-#     n=50 total) the buckets now read 66.7% / 44.0% / 50.0%. The ADX>=50 arm — half
-#     the story — fell 82.4% -> 50.0%.
-#   * Raw WR was never the test. vs the ASK on the same rows: +1.68σ / -0.09σ /
-#     +0.35σ. Nothing clears any bar, and the ask is ~0.45 in ALL THREE buckets, so
-#     the book does not price ADX and neither do the outcomes.
-#   * The skipped 25-50 band is NOT a trap: edge -0.8pp at z=-0.09 = priced fair.
-#   * NULL SIM (5k reps, outcomes ~ Bernoulli(ask), same 6x5 band grid, n=50):
-#     median max|z| found by PURE LUCK = 1.77, 95th pct = 2.82. Our best real cell
-#     (ADX<25) = 1.68 — luck beats it 62% of the time. A 3-way split of n=50 over 30
-#     band combinations manufactures a beautiful bimodal band on coin-flip data every
-#     single run. That is what the 07-14 finding was.
-#   * Consistent with [[project_pm_ask_is_efficient_closed]]: Strength ≡ ADX/50
-#     (corr 0.997) and the Bybit macro grid was refuted 07-15 on this same variable.
-#
-# Re-enable ONLY via a pre-registered forward test (freeze the band BEFORE scoring,
-# null sim first, |z|>=2.4). The ADX>=50 arm on the full cohort (+9.3pp, +2.34σ,
-# n=115) is the one candidate — still short of the bar, and post-hoc sliced.
-# Read by BOTH polymarket_updown_bot.py AND polymarket_dashboard.py (which also
-# excludes skipped flips from the modelled flip P&L) — they import these constants,
-# so both processes must be restarted for a change to take effect.
 FLIP_ADX_LO = float(os.getenv("POLYMARKET_FLIP_ADX_LO", "0"))
 FLIP_ADX_HI = float(os.getenv("POLYMARKET_FLIP_ADX_HI", "0"))
-# FADE SHADOW MODE (2026-07-11): keep the fade book in shadow when going LIVE —
-# it still evaluates, records legs, and books MODELLED P&L for measurement, but NEVER
-# places a real order / risks real capital (the fade edge isn't live-validated yet).
-# The t3 book trades real; the fade stays dry-run even when self.live. Default ON.
 FADE_SHADOW = os.getenv("POLYMARKET_FADE_SHADOW", "1").strip().lower() in (
     "1", "true", "yes", "on")
 
 
-# ONE-SHOT LIVE PLUMBING TEST (2026-07-13) — the flip book is normally pure
-# SHADOW (and the fade book stays shadow when FADE_SHADOW=on), so no real order
-# from either has ever exercised the executor.buy → fill → record → settle →
-# redeem path end-to-end (the t3 gate rarely stakes, so we've been waiting on it
-# for days). This arms a SINGLE real order on a normally-shadow book: config
-# `<book>_live_oneshot` = 1/arm → the next qualifying signal on that book places
-# ONE real (small, USDC-denominated) order, then _consume_oneshot flips the flag
-# to 'done' so it can NEVER fire again without being re-armed (restart-safe, since
-# the flag lives in polymarket_config). Read every tick → arm/disarm from the dash
-# with no restart. Default OFF for BOTH books; the fade flag is wired but left off.
 def _oneshot_armed(book):
     """True iff a one-shot LIVE test order is armed for `book` (flip/fade)."""
     v = get_config(f"{book}_live_oneshot", None)
@@ -2026,7 +1561,6 @@ def _consume_oneshot(book):
 
 def _oneshot_stake_usd(book):
     """USDC size for the one-shot test order (NOT share-count limited — PM orders
-    are USDC-denominated). Config `<book>_live_stake_usd` wins, else env, else $1
     (a safe minimum that should clear PM's order floor on the first try; lower it
     from the dash to go cheaper once the plumbing is proven)."""
     v = get_config(f"{book}_live_stake_usd", None)
@@ -2038,15 +1572,6 @@ def _oneshot_stake_usd(book):
         return 1.0
 
 
-# --- SWINGFADE bounded live-test batch (2026-07-24) ------------------------
-# The shadow "100% fill" is computed off the ask ladder AS SEEN AT DECISION — which
-# is EXACTLY the optimistic view that showed oppfade as fillable right before it went
-# 0-for-35 live (every filled order a loser, the winners left in NO_FILL by taker
-# adverse selection). Shadow therefore CANNOT answer "do winners fill?"; only a real
-# order can. This runs a BOUNDED batch of small ($1) real swingfade orders so the one
-# metric that matters — fill rate ON WINNERS — can be measured for ≤ max×stake at
-# risk. Fully dash-settable, read every tick; the counter auto-disarms swingfade_live
-# once the batch is spent so it can never quietly become an open-ended live book.
 def _swingfade_test():
     """(active, stake_usd, max_n, count) for the bounded $1 live-test batch.
     active only when `swingfade_test_max` > 0 AND `swingfade_test_count` < it."""
@@ -2085,78 +1610,22 @@ def _swingfade_test_tick(filled):
     except Exception as e:
         print(f"[swingfade-test] counter update failed: {type(e).__name__}: {e}",
               flush=True)
-# ABSOLUTE per-trade STAKE CAPS (2026-07-11) — PM's btc-updown books are thin
-# and slippage grows with size (live snap: $250 buy = +74bps, $1k = +400bps, $2.5k =
-# +850bps on the ~0.74 side; the CHEAP side the fade buys slips ~3-4x worse per $).
-# The cap bounds per-window slippage so compounding doesn't quietly start eating the
-# edge — bankroll keeps growing but per-trade size PLATEAUS at what one 5-min window
-# can absorb. 0 = uncapped. t3 tolerates more (hold-to-settle survives slippage);
-# the fade buys the cheap side so it's capped tighter.
 T3_MAX_STAKE_USD = float(os.getenv("POLYMARKET_T3_MAX_STAKE_USD", "250"))
 FADE_MAX_STAKE_USD = float(os.getenv("POLYMARKET_FADE_MAX_STAKE_USD", "50"))
 POLY_FEE_RATE = 0.07                                                    # crypto taker
-# Execution: START on the TAKER plan for BOTH books (T+3 continuation maker =
-# adverse selection, confirmed bad). The FADE may later be switched to MAKER —
-# but only once the reversal probes prove maker fills are actually gettable on
-# the opposite (2026-07-10). Toggle OFF = taker (default); when the probe
-# data supports it, POLYMARKET_FADE_MAKER=1 makes the fade rest post-only and
-# record $0 fee on maker fills (fade_pnl maker=True), taker fallback otherwise.
 FADE_MAKER = os.getenv("POLYMARKET_FADE_MAKER", "0").strip().lower() in (
     "1", "true", "yes", "on")
-# HIGH-FADE (the ~9:1 fade) — EXPERIMENTAL 3rd book (2026-07-10). The normal
-# fade fires on cheap-ask (<=0.80) reversals → opposite ~0.20-0.50 (~2-5:1). This
-# fires on EXPENSIVE-ask reversals (our side ~0.90, i.e. MODERATE / high-ask STRONG
-# that the T+3 gates skip) → buys the CHEAP opposite (~0.10) → ~9:1 on a real
-# reversal. Signal precision is unproven (MODERATE shadow ~20% on n=5), so it's
-# gated behind POLYMARKET_HIGH_FADE (default OFF) + a SMALL flat size + only fires
-# when the opposite is genuinely cheap (<= HFADE_MAX_OPP_ASK). book tag "hfade".
 HIGH_FADE = os.getenv("POLYMARKET_HIGH_FADE", "0").strip().lower() in (
     "1", "true", "yes", "on")
 HFADE_STAKE_FRAC = float(os.getenv("POLYMARKET_HFADE_STAKE_FRAC", "0.05"))   # flat, small
 HFADE_MAX_OPP_ASK = float(os.getenv("POLYMARKET_HFADE_MAX_OPP_ASK", "0.20"))  # opposite must be cheap
-# ...but NOT too cheap. Payoff-ratio finding (2026-07-10): the only winning fades
-# sat at ~6:1 (opposite ~0.14 = an ACHIEVABLE reversal); everything deeper (0.02-
-# 0.10 = 9:1-50:1) went 0 wins / -$127 — that reversal never happens in 120s. So
-# only fade the REACHABLE band [HFADE_MIN_OPP_ASK, HFADE_MAX_OPP_ASK] (~0.12-0.20,
-# 5-8:1); skip the deep-OTM graveyard.
 HFADE_MIN_OPP_ASK = float(os.getenv("POLYMARKET_HFADE_MIN_OPP_ASK", "0.12"))
-# FADE CONFIRMATION — REMOVED 2026-07-30 ("the 3 sec lead binance has is not
-# usable here... remove any trace of binance in pm BTC"). This gate WAS the whole
-# justification for the fade books: a fade buys the opposite at price a = the
-# market-implied reversal prob, so it is +EV only if P(reversal|signal) > a + fees,
-# and the only signal claimed to lift P(reversal) above a was the ~3s Binance lead
-# turning against the T+3 side (FADE_BIN_CONFIRM_BPS=2, FADE_STRONG_CONFIRM_BPS=10,
-# FADE_REQUIRE_BINANCE). With the lead gone there is NO confirming signal left, so
-# fade/hfade have no edge story — they stay SHADOW (FADE_SHADOW=1) and must not be
-# armed live until a Chainlink-native confirmation is validated from scratch.
-# FADE SELECTIVITY (2026-07-11): "only 1-2 fades in 24h, don't fire blindly."
-#  - FADE_MAX_PER_DAY: hard rolling-24h cap on fade+hfade fires (DB-backed, survives
-#    restarts). Once hit, we take the T+3 continuation instead of fading.
 FADE_MAX_PER_DAY = int(os.getenv("POLYMARKET_FADE_MAX_PER_DAY", "2"))
 # FADE ADX FLOOR (2026-07-13 loser analysis): fades only pay when there's a
 # strong move to snap back from — the winners had adx_short 61–82, the confirmed
 # loser 43. Require the short-window ADX ≥ this on BOTH fade and hfade entries.
 FADE_MIN_ADX_SHORT = float(os.getenv("POLYMARKET_FADE_MIN_ADX_SHORT", "55"))
-# FADE SALVAGE EXIT (2026-07-10 — "early exit if it goes wrong, save $"):
-# fades are normally held to settle, BUT if the reversal is failing — the fade
-# token bid has dropped below FADE_SL_FRAC of the entry — sell at market to
-# salvage the remaining premium instead of riding to $0. 1s polling while a fade
-# is open makes the reaction fast. Set FADE_SL_FRAC=0 to disable (hold to settle).
-# DEFAULT FLIPPED 0.5 -> 0 (2026-07-13): salvage-at-0.5×entry is structurally
-# −EV for a cheap fade token (recovers ~0.5a while capping the convex upside; hold-
-# to-settle wins whenever reversal prob p > a/2 ≈ 6-10%, observed 67-80%). PROVEN on
-# the dry-run book: FADE_EXIT salvage cuts realized −$113 (the single biggest loss
-# bucket); the same fades HELD TO SETTLE model +$78 (hfade) — a ~$176 swing. Fades
-# are SHADOW (FADE_SHADOW=1) so this is modeling fidelity only, zero real capital.
-# See [[project_fade_salvage_grace_audit]] / RESEARCH_TO_PROD_ENFORCEMENT_AUDIT.md.
 FADE_SL_FRAC = float(os.getenv("POLYMARKET_FADE_SL_FRAC", "0"))
-# SALVAGE GRACE (2026-07-13): don't arm the salvage for the first
-# FADE_SALVAGE_GRACE_S seconds after the fill. A single first-tick bid dip was
-# stopping fades out ~2s into an 80s+ window that then recovered to settle
-# in-favour (the hfade …3912200 winner cut for -$0.53 vs +$4.10 held). In-band
-# data: EVERY wrongly-cut winner bailed <15s; every >=15s bail genuinely failed.
-# So we grace the first-tick noise, re-check at grace-expiry, then bail if the
-# reversal is still failing. 0 = disable the grace (arm immediately, old behaviour).
 FADE_SALVAGE_GRACE_S = float(os.getenv("POLYMARKET_FADE_SALVAGE_GRACE_S", "15"))
 # DECISION / EXIT FEED — CHAINLINK, NOT CONFIGURABLE (2026-07-30). Both used to be
 # env-switchable to "binance" to exploit the ~3s lead: DECISION_FEED could drive
@@ -2178,11 +1647,6 @@ NEAR_CLOSE_FAST_S = int(os.getenv("POLYMARKET_NEAR_CLOSE_FAST_S", "60"))
 FAST_POLL_S = float(os.getenv("POLYMARKET_FAST_POLL_S", "1"))
 LATE_BAIL_S = int(os.getenv("POLYMARKET_LATE_BAIL_S", "15"))
 LATE_BAIL_MIN_BPS = float(os.getenv("POLYMARKET_LATE_BAIL_MIN_BPS", "2"))
-# HYBRID (2026-07-11): hold-to-settle drops the noise SL/SL_REVERSAL but KEEPS
-# the late-window BAIL — the only early cut that fires on a REAL late reversal rather
-# than intra-window noise, so it recovers reversal-losses (e.g. the 07-11 −$26 window
-# that reverted in the last 120s) WITHOUT cutting winners (a winner has the feed
-# AGREEING at the close → never fires).
 HTS_BAIL_MIN_BPS = float(os.getenv("POLYMARKET_HTS_BAIL_MIN_BPS", "2"))
 # BAIL BID CEILING (2026-07-11): only bail if the token BID has also fallen to
 # <= this — i.e. the MARKET confirms we're losing, not a lone feed blip. Fixes the
@@ -2227,11 +1691,8 @@ def floor_shares(sh):
     """Recordable share count: FLOOR to 2dp, never round up (2026-07-25).
 
     `round(sh, 2)` can land ABOVE what we actually hold, and Polymarket then rejects
-    the whole sell with `not enough balance / allowance`. Real case: a $1 fill at
     0.22 = 4.545453sh recorded as 4.55 -> every exit attempt rejected for the full
-    window; the same $1 at 0.13 = 7.692307sh recorded as 7.69 -> sold fine. Whether
     a leg could be exited was being decided by which way the 2nd decimal rounded.
-    Flooring strands <0.01 share (worth <$0.01) which simply settles on-chain.
     """
     if sh is None:
         return None
@@ -2267,9 +1728,7 @@ def taker_pnl(entry_ask, exit_reason, exit_px, shares, spread=0.0):
 
 def fade_pnl(opp_fill_px, won, shares, maker=False):
     """Recorded P&L for a FADE leg (buy the cheap opposite, hold to settle).
-    `won` True iff the original T+3 call reversed (opposite settles $1). The
     fade is MAKER-PREFERRED: when it fills as a resting post-only order the
-    entry pays $0 fee (2026-07-10 — "for fades we may be able to get the
     maker fills"); a taker fallback pays the 0.07*p*(1-p) fee. Held to settle,
     so no exit fee (on-chain redemption isn't a trade)."""
     if opp_fill_px is None or shares is None or won is None:
@@ -2289,7 +1748,6 @@ def hold_to_settle_pnl(book, entry_price, shares, won, fade_maker=False):
 
       fade/hfade  -> fade_pnl: maker fill pays no entry fee, taker fill does.
       TAKER_HOLD_BOOKS (t3/flip/oppfade/swingfade) -> taker_pnl: taker BUY, fee on
-        the ENTRY only; a win redeems on-chain at $1/share with no exit fee.
       anything else -> the raw (payout - entry) x shares, fee-free.
     """
     payout = 1.0 if won else 0.0
@@ -2308,25 +1766,6 @@ TP_BID = float(os.getenv("POLYMARKET_TP_BID", "0.90"))
 SL_BID = float(os.getenv("POLYMARKET_SL_BID", "0.30"))
 SL_REVERSAL_BPS = float(os.getenv("POLYMARKET_SL_REVERSAL_BPS", "3.0"))
 
-# --- HOLD-TO-SETTLE for the T+3 continuation book (2026-07-11) ---
-# 30-day Chainlink backtest: staked tiers are 91.3% DIRECTIONALLY correct
-# (STRONG 92.9%, MOD-STRONG 88.1%, n=2,909) and the entry gate already requires
-# ask < tier_acc, so every staked t3 trade is +EV IF HELD to the 5-min boundary.
-# The bid-0.30 SL was converting correct calls into near-total losses on
-# intra-window noise (hold-to-settle +112 vs realized -36 on the 07-10/11 run).
-# When ON, t3 legs SKIP the intrabar SL / SL_REVERSAL and ride to settlement; the
-# only early exits are a HIGH-bid TP (locks a near-certain win) and a LATE, feed-
-# confirmed BAIL (disaster hatch, not intrabar noise).
-# DEFAULT FLIPPED 0 -> 1 (2026-07-13), RESOLVED by scripts/t3_exit_policy_backtest.py:
-#   • Large-sample Chainlink settle accuracy: STRONG 93.1% (n=189), MODERATE-STRONG
-#     84.7% (n=111) → hold-to-settle is +EV whenever ask < tier WR, which
-#     MAX_ENTRY_ASK=0.80 already guarantees (+0.24 to +0.37 per $1 at ask 0.67).
-#   • Direct A/B on the 17 real staked legs: the intrabar STOP HURT 12/17 (shook out
-#     settle-winners, e.g. ask 0.76 stopped −0.67/$ vs hold +0.30/$); hold beats stop
-#     −0.045 vs −0.076 per $1. Whole-book dry-run reconciliation: realized −$63 vs
-#     hold-to-settle +$93 on t3.
-# Pairs with fractional-Kelly sizing (TODO) to bound the full-stake variance on the
-# ~15% genuine misses; consider a ~0.55 ask floor (thinner n=11 evidence).
 HOLD_TO_SETTLE = os.getenv("POLYMARKET_HOLD_TO_SETTLE", "1").strip().lower() in (
     "1", "true", "yes", "on")
 HOLD_TP_BID = float(os.getenv("POLYMARKET_HOLD_TP_BID", "0.97"))
@@ -2340,55 +1779,16 @@ MAX_SPREAD = float(os.getenv("POLYMARKET_MAX_SPREAD", "0.06"))
 MIN_ASK = float(os.getenv("POLYMARKET_MIN_ASK", "0.05"))
 MAX_ASK = float(os.getenv("POLYMARKET_MAX_ASK", "0.95"))
 
-# --- MAX ENTRY ASK (risk:reward cap) ---
-# Buying a token at a high ask has terrible R:R: at ask 0.83 the exit-on-win
-# (TP bid) nets ~+0.10/share while a stop can lose ~0.55/share, so a few losers
-# swamp many small winners even at a high win-rate. The first 9 dry-run stakes
-# bore this out: the entry≥0.82 bucket was a NET LOSER (4 wins +$2.60, 2 losses
-# −$5.45) while entry≤0.80 was all winners (+$3.85). Only stake when best_ask is
-# at or below this cap. (Distinct from MAX_ASK 0.95, which is a liquidity/sanity
-# bound.) Tune with more data — do NOT treat the default as validated.
 MAX_ENTRY_ASK = float(os.getenv("POLYMARKET_MAX_ENTRY_ASK", "0.80"))
 
-# --- MIN ENTRY ASK (adverse-selection / calibration floor) ---
-# The mirror problem at the CHEAP end. A t3 dry-run book audit (40 staked legs
-# 07-09..07-14, 2026-07-14) found realized accuracy tracks the ENTRY ASK,
-# NOT the model's tier_acc (0.877): below ~0.72 the win rate collapses to a
-# coinflip and the book bleeds. Entry-ask buckets (win-rate / P&L):
-#     <0.60      50%  -$65.90        0.72-0.80  88%  -$9.10
-#     0.60-0.72  50%  -$4.86         0.80-0.86  75%  +$5.51
-# i.e. ~95% of the book's -$74 loss is sub-0.72 entries on the OLD WEAK-heavy
-# book. Forward tape 2026-08-25..09-13 on card-qualified STRONG/MS inverts that:
-# BTC 0.50-0.60 n=95, 88.4% won vs 51.1% priced, +$66.89 per $1. The 0.72 floor
-# was the skip reason on 122/124 of those BTC cheap tickets. T3 now uses
-# T3_ASK_FLOOR (0.50) inside t3_book_ok; this legacy floor only applies if
-# T3_BOOK_ON is off. Keep it aligned with T3_ASK_FLOOR so a leftover path
-# cannot resurrect 0.20-0.40 lotteries. Set 0 to disable.
 MIN_ENTRY_ASK = float(os.getenv("POLYMARKET_MIN_ENTRY_ASK", "0.50"))
 
 # --- live execution slippage caps (protect FAK market orders) ---
 BUY_SLIP = float(os.getenv("POLYMARKET_BUY_SLIP", "0.03"))   # max_price = ask + this
 SELL_SLIP = float(os.getenv("POLYMARKET_SELL_SLIP", "0.03"))  # min_price = bid - this
-# OBSERVATION-only cap for opp_ask_ladder (2026-07-20). NOT an execution guard --
-# nothing sizes or prices off it. The 07-19 probe logged the ladder to
-# ask+BUY_SLIP, which made the depth question unanswerable above the guard: the
-# opp-fade's EV breakeven is ask+0.089 (true rate = ask + the 8.9pp edge) while
-# BUY_SLIP stops at ask+0.03, so ~$93 median depth inside the cap was a floor, not
-# a measurement. Widen the LOOK to past breakeven so we can tell "no liquidity"
-# from "liquidity outside our guard" before touching BUY_SLIP itself.
 LADDER_OBS_SLIP = float(os.getenv("POLYMARKET_LADDER_OBS_SLIP", "0.15"))
 MIN_USDC_TO_TRADE = float(os.getenv("POLYMARKET_MIN_USDC", "1.0"))
 
-# --- MAKER execution (post-only, reprice toward mid; DEFAULT and only route) ---
-# Polymarket's 2026 dynamic TAKER fee peaks at exactly p=0.50 -- where every BTC
-# up/down window sits -- and Crypto is the top category (feeRate 0.07):
-#   fee = shares * 0.07 * p * (1-p)  ->  ~$1.75/100sh at 0.50  ->  ~3.5%/side,
-#   ~7% round-trip of notional, ~60x the Binance 11bps cost bar. That haircut
-# eats the entire T+3 continuation edge. MAKERS PAY $0, so we only ever rest
-# post-only limits and reprice toward mid; we NEVER cross. The SDK exposes just
-# the Global CLOB (chain 137, clob.polymarket.com) -- there is no US venue to
-# route the flat-0.10% taker schedule through -- so maker-on-Global is the only
-# fee escape. Both legs (entry + exit) are maker.
 MAKER_MODE = os.getenv("POLYMARKET_MAKER_MODE", "1") not in ("0", "false", "False", "")
 TICK = float(os.getenv("POLYMARKET_TICK", "0.01"))              # 0.01-tick markets
 MAKER_REPRICE_S = float(os.getenv("POLYMARKET_MAKER_REPRICE_S", "8"))   # dwell/leg
@@ -2516,11 +1916,6 @@ GATE_ENFORCE = MAKER_FILL_GATE in ("on", "1", "true", "yes", "enforce")
 GATE_ANY = MAKER_FILL_GATE not in ("off", "0", "false", "no", "")
 VOL_WINDOW_S = float(os.getenv("POLYMARKET_VOL_WINDOW_S", "60"))   # trade-rate lookback
 
-# --- multi-entry / re-entry within one 5-min window ---
-# The T+3 continuation call is the first entry; if it exits early (esp. on a
-# reversal) we re-evaluate continuously while flat and re-enter — including the
-# opposite side — as long as the new move clears the same tier/liquidity/
-# breakeven gates. Bounded because every market round-trip pays the spread.
 MAX_ENTRIES_PER_WINDOW = int(os.getenv("POLYMARKET_MAX_ENTRIES_PER_WINDOW", "3"))
 LATE_ENTRY_CUTOFF_S = int(os.getenv("POLYMARKET_LATE_ENTRY_CUTOFF_S", "270"))  # no new entry in last 30s
 REENTRY_COOLDOWN_S = int(os.getenv("POLYMARKET_REENTRY_COOLDOWN_S", "15"))     # min gap between legs
@@ -2530,13 +1925,6 @@ REENTRY_COOLDOWN_S = int(os.getenv("POLYMARKET_REENTRY_COOLDOWN_S", "15"))     #
 # alters behaviour (the existing re-entry loop still stakes if a revision qualifies).
 LOG_T3_REVISIONS = os.getenv("POLYMARKET_LOG_T3_REVISIONS", "1").strip().lower() in (
     "1", "true", "yes", "on")
-# RE-FLIP SHADOW: when the re-entry re-analysis FLIPS direction vs the T+3 call
-# (price crossed back through the window open -> small move -> WEAK tier, which the
-# staking gate rejects), log the flipped side + the OBSERVED ask on it. Backtest
-# (Chainlink, 14d) shows those flips are ~70% directionally right (T+3 was ~30% on
-# the same windows) but currently thrown away by the no-stake filter. This measures
-# the real ask at flip time so we can score whether staking them is +EV. Pure,
-# isolated logging: never stakes, never mutates trading state. [[project_grind_liq_fade_audit]]
 RE_FLIP_SHADOW = os.getenv("POLYMARKET_RE_FLIP_SHADOW", "1").strip().lower() in (
     "1", "true", "yes", "on")
 
@@ -2571,11 +1959,6 @@ ADX_SHORT_PERIOD = int(os.getenv("POLYMARKET_ADX_SHORT_PERIOD", "7"))
 # so the tier is viable. Still subject to the breakeven + liquidity + ADX-
 # unfavourable gates (it's not in VALUE_TIERS, so ADX 20-25/>=35 still vetoes it).
 NO_STAKE_TIERS = {"WEAK", "MODERATE", "VERY STRONG", "EXTREME"}
-# The tiers we actually stake = every label tier_for can emit minus the no-stake
-# set (currently MODERATE-STRONG / STRONG). EXTREME is ~0.90: high WR, no payout,
-# and the 0.90 book does not fill a $1 FAK at the quote. Used for the
-# "qualified tiers" predicted-accuracy breakout so the no-stake eval legs
-# don't dilute it.
 STAKED_TIERS = {lbl for _, lbl, _ in TIERS} - NO_STAKE_TIERS
 
 # First number after the word "ask" — the observed best ask on the side we called.
@@ -2682,23 +2065,6 @@ def should_stake(label, adx_value):
     return True
 
 
-# ---------------------------------------------------------------------------
-# T3 BANK BOOK — the validated entry stack (2026-07-29)
-# ---------------------------------------------------------------------------
-# Implements PM_T3_BANKBOOK_FILTERS.md §2 verbatim. Derived from 866 deduped
-# windows (2026-07-24 -> 07-29) and reconciled cell-for-cell against
-# reports/pm_t3_tier_shadow_20260724_20260729.xlsx: weekday Stage1+2 reproduces
-# n=80 / +$109.86 exactly, and the all-days view reproduces the workbook's own
-# per-tier summary (MS $21.94 / STRONG $8.26 / MODERATE $10.69 / WEAK $0.38).
-#
-# WHY THIS BOOK STAKES TIERS should_stake() REFUSES: NO_STAKE_TIERS blocks WEAK
-# and MODERATE, which are 77% of this book's weekday profit ($84.31 of $109.86).
-# The workbook's "AVOID WEAK" note is computed on its Date:All filter, where WEAK
-# is +$0.38/n=102 — but that number is the WEEKEND dragging it down (weekdays
-# +$61.40/n=53, weekends -$61.02/n=49). Once Stage 1 runs, WEAK is the single
-# largest contributor. So this gate REPLACES should_stake() for book="t3"; it does
-# not layer on top of it. Confirmed by 2026-07-29 over the workbook's own
-# "EXCLUDE WEAK" line, which contradicts its "do NOT trade weekends" line.
 T3_BOOK_ON = os.getenv("POLYMARKET_T3_BOOK_ON", "1") not in ("0", "false", "False", "")
 # Frozen first-principles replacement gate (2026-09-22).  Opt-in so rollback is
 # one environment line and historical tooling can still replay the legacy gate.
@@ -2718,11 +2084,6 @@ def t3_live_ask_ok(signal_ask, live_ask):
     if not (math.isfinite(signal_ask) and math.isfinite(live_ask)):
         return False
     return T3_MAX_ASK_DROP <= 0 or live_ask >= signal_ask - T3_MAX_ASK_DROP - 1e-9
-# BTC T3 shadow challenger (2026-08-31). OFF 2026-09-13: VERY STRONG/EXTREME
-# print 98%+ accuracy at ask ~0.90, which is both unfillable as a $1 FAK at
-# the quote and priced in (BTC EXTREME card-ask set -$0.01). Re-enable with
-# POLYMARKET_BTC_T3_SHADOW_CHALLENGER=1; the branch still only fires while
-# t3_live=0 and never places a real order.
 BTC_T3_SHADOW_CHALLENGER = os.getenv(
     "POLYMARKET_BTC_T3_SHADOW_CHALLENGER", "0").strip().lower() not in (
         "0", "false", "no", "off", "")
@@ -2742,15 +2103,6 @@ def btc_t3_shadow_challenger_active():
     """True only for BTC while T3's own live switch remains explicitly off."""
     return (not t3_entries_stopped() and ASSET == "BTC" and BTC_T3_SHADOW_CHALLENGER
             and not _book_live("t3", False))
-# Stage 2: tier -> (ask_pred cap or None, be_wr cap). Tiers absent are EXCLUDED
-# entirely (WEAK / MODERATE / VERY STRONG / EXTREME / sub-2bps).
-# 2026-09-13 tape (epoch 2026-08-25..09-13, $1 taker hold-to-settle):
-#   card-qualified STRONG/MS 0.50-0.68 is the monetizable band
-#     BTC n=111 WR 83.8% priced 53.1% +$64.14; ETH n=112 WR 71.4% +$34.14
-#   WEAK/MODERATE modelled $1 HTS: BTC -$53 / ETH -$35
-#   0.90+ EXTREME/VERY STRONG: high WR, ~fair vs the ask, $1 FAK does not
-#     fill at the quote. Per-tier cap here is 0.68; T3_ASK_CEIL enforces it
-#     on every T3 route so no legacy path can reopen 0.80-0.90.
 T3_BOOK_TIER_RULES = {
     "MODERATE-STRONG": (0.68, 0.80),
     "STRONG":          (0.68, 0.90),
@@ -2761,45 +2113,10 @@ T3_BOOK_TIER_RULES = {
 # This alias keeps the rule visible at the T3 spec's own site without creating a
 # second definition.
 T3_BOOK_SKIP_DOW = PM_SKIP_DOW
-# Stage 3. adx (NOT adx_short — non-monotone across quartiles, no mechanism) is the
-# only one of the three with an a-priori mechanism ON BTC: the tiers price
-# CONTINUATION, and low ADX means there is no trend to continue. Bottom quartile
-# (9.6-18.9) is -$152.53 / edge -5.60pp / t=-2.08 across the full BTC file.
-# ETH NEVER had its own version of this study — the 17.0 threshold was inherited
-# from BTC by default, not independently derived. Reconstructed ADX(14) (same
-# adx_now() formula, via a 90-day Coinbase-OHLC proxy since we have no paid
-# Chainlink history — see project_chainlink_data_streams_cost_not_viable) on
-# n=19,778 ETH windows 2026-08-22: adx<17 hits 90.5%, adx>=17 hits 90.4% —
-# IDENTICAL, no discrimination at all, and within the three highest-volume
-# tiers (WEAK/MODERATE/MODERATE-STRONG) adx>=17 is slightly WORSE (e.g. WEAK
-# 81.7% vs 78.5%). On real ETH ask data the gate is also economically inert:
-# dropping it alone moves PnL by only +$0.45 (n=11->12) vs +$10.90 for dropping
-# T3_BOOK_MIN_ABS_BPS alone. Floored to 0 (no-op) for ETH; BTC's validated 17.0
-# is untouched.
 T3_BOOK_ADX_MIN = float(os.getenv(
     "POLYMARKET_T3_BOOK_ADX_MIN", "17.0" if ASSET == "BTC" else "0.0"))
-# Forward WR filter (2026-08-15, BTC 3bps floor): validated on a 95-row design
-# subsample only. Replayed 2026-08-22 against the full BTC tape (35,240 settled
-# decisions, 07-11..08-20): stacked on T3_REVISION_ASK_MIN it CUTS model P&L
-# (+$16.87/n=328 stacked vs +$42.73/n=1130 with revision-ask-min alone) — the
-# floor throws away more profitable volume than it protects on BTC. Floored to
-# 0 (no-op) for BTC.
-# ETH's own cited "7,660-row audit, WR plateau at 4bps" could not be reproduced
-# this session: replaying the CURRENT full ETH gate stack (adx>=17 included) on
-# real logged ETH decisions found n=11, PnL -$3.78; dropping this floor alone
-# (adx gate still on) gives n=47, PnL +$7.12; dropping both gives n=63,
-# PnL +$13.49. Same direction as BTC's finding — stacked with everything else,
-# the floor is net-negative on ETH's own real ask data too. Floored to 0
-# (no-op) for ETH as well, 2026-08-22. Both assets' floors are now 0; keep the
-# constant (rather than deleting it) so a future asset can reintroduce its own
-# validated cut without re-deriving the mechanism. Configurable for a clean
-# rollback/A-B.
 T3_BOOK_MIN_ABS_BPS = float(os.getenv(
     "POLYMARKET_T3_BOOK_MIN_ABS_BPS", "0.0"))
-# ETH live audit (2026-08-15): only the scheduled T+3 decision may spend the T3
-# ticket. ETH revisions were 22/41 (53.7%) and -$5.63 vs 8/9 and +$3.55 primary.
-# BTC keeps revisions so the 0.20-0.40 convex tickets can still fire; dumped
-# sub-0.20 revisions are scored out by T3_REVISION_ASK_MIN.
 T3_BOOK_PRIMARY_ONLY = os.getenv(
     "POLYMARKET_T3_BOOK_PRIMARY_ONLY", "1" if ASSET == "ETH" else "0"
 ).strip().lower() not in ("0", "false", "no", "off", "")
@@ -2811,41 +2128,10 @@ T3_BOOK_PRIMARY_ONLY = os.getenv(
 # the BTC-only ceiling.
 T3_REVISION_ASK_MIN = float(os.getenv(
     "POLYMARKET_T3_REVISION_ASK_MIN", "0.20"))
-# INITIAL-LEG (is_t3=True) flat ask ceiling (2026-08-22, BTC only). Replaces the
-# per-tier ask_cap (STRONG 0.90 / MODERATE-STRONG 0.80 / WEAK 0.80 / MODERATE
-# uncapped) for the PRIMARY decision only. Root cause this targets: within every
-# tier the ask on our predicted side has been drifting up week over week (WEAK
-# median ask 0.76->0.92 wk29->wk34) while hit rate held or improved (72->90%) —
-# the tier label was a proxy for R:R, ask IS the R:R driver, and the market is
-# steadily re-pricing the T+3 call more expensive at the same accuracy. Holdout
-# check (first half vs second half of the 07-11..08-20 tape) confirms a flat
-# 0.68 ceiling beats the tier-based caps in BOTH halves: H1 +$11.71/n=76 vs
-# tier-based +$10.55/n=162; H2 +$0.84/n=59 vs tier-based -$1.21/n=87 (tier-based
-# was UNDERWATER in H2, this flips it positive). Not validated for revisions
-# (is_t3=False keep their existing tier caps + T3_REVISION_ASK_MIN untouched)
-# or for ETH (no equivalent study run — falls back to the tier table there).
-# Expect n to keep shrinking over time as ask continues drifting up; this is a
-# price-following filter, not a one-time fix — re-check periodically.
 T3_INITIAL_ASK_CEIL = float(os.getenv(
     "POLYMARKET_T3_INITIAL_ASK_CEIL", "0.68")) or None
-# BTC universal price/EV guard (2026-08-25).  The live-equivalent replay uses
-# first qualifying decision per five-minute window, matching w["t3_staked"].
-# On 711 current-gate windows, asks >=0.68 lost despite high raw accuracy because
-# the payout could not fund misses.  Stacking ask<=0.68 with trailing vol<6 bps
-# produced +$22.37 before 08-15 and +$2.70 after 08-15 (+$4.22 after 08-19),
-# versus -$17.99 for the current post-08-15 gate.  Keep this separate from
-# T3_INITIAL_ASK_CEIL so an env override cannot accidentally reopen revisions.
-# Set to 0 only for an explicit BTC A/B rollback.  ETH is deliberately unchanged.
 T3_BTC_ASK_CEIL = float(os.getenv(
     "POLYMARKET_T3_BTC_ASK_CEIL", "0.68")) or None
-# Payable + fillable T3 ask band (2026-09-13). Live $1 T3 FAKs that actually
-# filled sat at 0.50-0.74 (ETH 100% fill-frac at quote, depth 20-50sh; BTC
-# cheap ~0.50 depth ~185sh). Asks >=0.90 print huge depth at worse rungs but
-# do not fill at the touch (model fill-frac 0.77; "insufficient book depth
-# 0% of $1 fillable to 0.99" with thousands of shares at quote). Floor 0.50
-# drops the 0.20-0.40 lottery (ETH <0.50 qualified WR 30%). Ceiling matches
-# T3_INITIAL_ASK_CEIL / T3_BTC_ASK_CEIL. The live REST ask is the fill price;
-# reason-text 0.51 flickers with a NULL ask column are not staked.
 T3_ASK_FLOOR = float(os.getenv("POLYMARKET_T3_ASK_FLOOR", "0.50"))
 T3_ASK_CEIL = float(os.getenv(
     "POLYMARKET_T3_ASK_CEIL",
@@ -2857,26 +2143,7 @@ T3_ASK_CEIL = float(os.getenv(
 # vol >= 12. Quiet ETH fade is 1-9. Rollback: POLYMARKET_MC_GATE=0.
 MC_GATE_ENABLED = os.getenv("POLYMARKET_MC_GATE", "1").strip().lower() not in (
     "0", "false", "no", "off", "")
-# T3 vol ceiling. Code default 12bps is the 2026-09-13 cut. Live 2026-09-17
-# raised both assets to 20 via POLYMARKET_MC_T3_VOL_MAX (STRONG/MS is a 6-20bps
-# displacement; post-restart BTC vol 12.8 and 14.0 were winners, vol 26 lost;
-# ETH vel-on + vol 20 is 32/33 WR 97% on 08-25..now vs 27 at vol 12). Rollback:
-# drop the env line (returns 12) or POLYMARKET_MC_T3_VOL_MAX=12.
 MC_T3_VOL_MAX = float(os.getenv("POLYMARKET_MC_T3_VOL_MAX", "12.0"))
-# SWINGBAND/SWINGFADE "fade" family MC gate (vol_3min_bps >= this before the
-# quiet-tape veto clears). Replayed 2026-08-22 on real re_flip_shadow ask data
-# for both assets (BOT.swingband_shadow_match, vol_3min_bps reconstructed via
-# a Coinbase-OHLC proxy — no vol column exists in that table, see
-# project_chainlink_data_streams_cost_not_viable): removing the gate raised
-# BOTH n and total PnL on both assets — BTC n=5/+$7.56 -> n=61/+$48.27, ETH
-# n=12/+$22.62 -> n=44/+$31.41. Sample is thin (n=5-61, far below the T3
-# book's thousands-of-rows validation) and vol_3min_bps here is a
-# reconstructed proxy, not real production data, so this is a WEAKER
-# evidence base than the T3 MC-gate removal above — flagged as a deliberate
-# risk call (2026-08-22), not a "validated" fix. mc_allows() still
-# fails closed on missing vol_3min_bps regardless of this floor. swingfade
-# stays SHADOW (its own MC-gate-off sensitivity was -$25.58/n=49, WR 8.2% —
-# do not extend this reasoning to swingfade going live).
 MC_FADE_VOL_MIN = float(os.getenv("POLYMARKET_MC_FADE_VOL_MIN", "0.0"))
 
 
@@ -2923,32 +2190,11 @@ def mc_allows(family, vol_3min_bps, *, enabled=None, t3_vol_max=None,
     return False, f"mc unknown family {family!r}"
 
 
-# A HOLE, not a ceiling. [0.74,0.80) is the band just under MAX_ENTRY_ASK=0.80 —
-# "just barely affordable" = maximum adverse selection ([0.76,0.78) alone is
-# -$59.63/n=29). The band immediately BELOW it is the best in the file
-# ([0.65,0.72) = +$64.40/n=48), so collapsing this into a single cap throws away
-# the best zone along with the worst. Set either bound equal to disable.
 T3_BOOK_ASK_HOLE_LO = float(os.getenv("POLYMARKET_T3_BOOK_ASK_HOLE_LO", "0.74"))
 T3_BOOK_ASK_HOLE_HI = float(os.getenv("POLYMARKET_T3_BOOK_ASK_HOLE_HI", "0.80"))
-# §3 sizing. k=20% of the book's OWN compounding bank, floored at PM's $1 minimum
-# order and capped by the depth ceiling. See size_position() for the full rationale.
 T3_BOOK_STAKE_FRAC = float(os.getenv("POLYMARKET_T3_BOOK_STAKE_FRAC", "0.20"))
 T3_BOOK_STAKE_CEIL = float(os.getenv("POLYMARKET_T3_BOOK_STAKE_CEIL", "50"))
 T3_BOOK_MIN_STAKE = float(os.getenv("POLYMARKET_T3_BOOK_MIN_STAKE", "1"))
-# T3 $100 MIDNIGHT-COMPOUNDING TRIAL (2026-09-23). Separate from the k=20%
-# scheme above — off by default, dash-config-gated so it can be armed/disarmed
-# without a restart once the 24h $1-flat forward check (started 2026-09-23) is
-# reviewed. Derivation: divisor 5.67 = the September-only flat-$1 candidate
-# tape's own max drawdown (4.536 stake-units) x 1.25 reserve -> stake = bankroll
-# / 5.67, i.e. ~17.6% of the daily-locked bank. Depth cap $79.59 = median
-# executable BTC T3 depth AT THE EXACT QUOTE from the 09-23 compounding/depth
-# study (POLYMARKET_SELECTED_MODES_COMPOUNDING_AND_DEPTH_2026-09-23.md) — past
-# this the compounding formula stops scaling the stake up and holds it flat,
-# it does not walk the book for more. DD halt 6.80 stake-units = 1.5x that same
-# September study's max DD, deliberately calibrated IN-SAMPLE on the regime
-# being traded (see t3_compound_decision docstring) — known limitation, not
-# an oversight; it stops the book for a human to re-look, it does not resume
-# itself.
 T3_COMPOUND_BASE_USD = float(os.getenv("POLYMARKET_T3_COMPOUND_BASE_USD", "100"))
 T3_COMPOUND_DIVISOR = float(os.getenv("POLYMARKET_T3_COMPOUND_DIVISOR", "5.67"))
 T3_COMPOUND_DEPTH_CAP_USD = float(os.getenv("POLYMARKET_T3_COMPOUND_DEPTH_CAP_USD", "79.59"))
@@ -2958,7 +2204,6 @@ T3_COMPOUND_DD_HALT_UNITS = float(os.getenv("POLYMARKET_T3_COMPOUND_DD_HALT_UNIT
 
 def t3_compound_on():
     """Dash-config wins (flip live, no restart), else the systemd env, else off.
-    Same precedence as get_capital() — this is what lets the 24h $1-flat -> $100
     compounding switch happen with a config write instead of a deploy."""
     v = get_config("t3_compound_on", None)
     if v is None:
@@ -3001,13 +2246,6 @@ def t3_compound_decision(bankroll, peak, *, divisor=T3_COMPOUND_DIVISOR,
         reason = (f"dd ${dd:.2f} / stake ${stake:.2f} = {dd_units:.2f}x >= "
                   f"{dd_halt_units:.2f}x (1.5x the Sept-study 4.536-unit max DD)")
     return (0.0 if halt else stake), new_peak, halt, reason
-# velocity_frac floor. Default 0 = reject a real negative (NULL still passes,
-# spec §2 Stage 3). Set POLYMARKET_T3_BOOK_VELOCITY_MIN=off to compile the
-# gate out. BTC live 2026-09-17: cheap STRONG/MS vel<0 is still +EV
-# (n=64 WR 81.2% +$33.13 on 08-25..now; post-restart vel-off + vol20 is
-# 4W/0L). ETH MUST stay at 0 — same cohort vel<0 is WR 56.8% / +$0.28, and
-# post-restart vel-off is 2W/4L -$3.01 with H1→H2 decay. Do not copy BTC's
-# env onto the ETH unit.
 def _t3_velocity_min_from_env(raw):
     s = (raw if raw is not None else "0").strip().lower()
     if s in ("off", "none", "false", "no", ""):
@@ -3017,19 +2255,6 @@ def _t3_velocity_min_from_env(raw):
 
 T3_BOOK_VELOCITY_MIN = _t3_velocity_min_from_env(
     os.getenv("POLYMARKET_T3_BOOK_VELOCITY_MIN", "0"))
-# --- T3 EXECUTION () ---------------------------------------
-# The entry FAK is a DOLLAR sweep of the real ask ladder, judged on the fraction
-# of the TICKET it fills — the same shape the live swingband/swingfade books use
-# via sweep_ladder(). It replaces `walk_fill(...).filled < MIN_SHARES`, which was
-# an ask ceiling in disguise: walk_fill can never return more than the shares
-# asked for, so at a $1 ticket `filled >= 5` required `ask <= 0.20`. Measured over
-# the 7.6 days to 2026-08-06 that silently refused 230 of 233 gate-passing
-# decisions as "insufficient book depth" — 92% of them with the ENTIRE $1 ticket
-# resting at the quoted ask (median 122sh available against a 1.49sh request).
-# T3_PAYUP is the spec's pay-up bound (PM_T3_BANKBOOK_FILTERS.md §3): fill 95% at
-# the quote, then pay at most one cent. Replay says +1c buys 3 extra trades at
-# +1.80bps mean slippage and walking further (to the hard 0.80) adds NOTHING —
-# a ~1.5sh order never leaves the touch — so 0.80 stays as the outer bound only.
 T3_PAYUP = float(os.getenv("POLYMARKET_T3_PAYUP", "0.01"))
 T3_MIN_FILL_FRAC = float(os.getenv("POLYMARKET_T3_MIN_FILL_FRAC", "0.95"))
 # T3 (BTC + ETH): skip the order if the ask has dropped this far below the decision ask by
@@ -3188,8 +2413,6 @@ def t3_book_ok(*, window_start_utc, tier, ask_pred, adx, velocity_frac,
         else:
             return False, f"first-principles T3 unsupported asset {ASSET}"
         return True, f"ok {ASSET} first-principles T3 (move {move:.2f} >= {min_move:.2f} {min_src})"
-    # Forward-validated WR filter. Use absolute displacement so Up and Down calls
-    # are treated symmetrically; missing/non-finite values fail closed.
     if _bad(decision_bps) or abs(decision_bps) < T3_BOOK_MIN_ABS_BPS:
         return False, (f"abs decision_bps {decision_bps} < "
                        f"{T3_BOOK_MIN_ABS_BPS}")
@@ -3561,16 +2784,6 @@ def t3_price_diag(ts):
         return None, None
 
 
-# TWAP-LOCK (2026-09-29). Settlement = mean of the ~1Hz PM-feed ticks over
-# [T+240, T+300] vs price_open (the previous window's same 60s TWAP) — verified
-# against Gamma eventMetadata finalPrice/priceToBeat to 0.04bps median, and it
-# reproduces 99.55% of 2008 BTC outcomes. From T+240 the average locks in second
-# by second, so late in the window the leader is near-certain. Validated on 862
-# BTC windows of REAL Polymarket fills (data-api trades, first leader-side fill
-# at/after T+E, fee-net, feed 2s stale): T+280..294 with |gap|>=0.5bps -> 100%
-# WR, n=188-322 per offset, EV ~+0.9-1.2c per $1 (fills sit at ~0.99). The edge
-# is THIN: one loss costs ~100 wins. Gate below is tighter than validated
-# (>=1bps, ask floor) so a stale/wrong feed that disagrees with the book skips.
 TWAP_LOCK_T0_S = int(os.getenv("POLYMARKET_TWAP_LOCK_T0_S", "280"))
 TWAP_LOCK_T1_S = int(os.getenv("POLYMARKET_TWAP_LOCK_T1_S", "294"))
 TWAP_LOCK_MIN_BPS = float(os.getenv("POLYMARKET_TWAP_LOCK_MIN_BPS", "1.0"))
@@ -3582,16 +2795,6 @@ TWAP_LOCK = os.getenv("POLYMARKET_TWAP_LOCK", "1").strip().lower() in (
     "1", "true", "yes", "on")
 
 
-# TWAP-EDGE (2026-09-29). The settlement TWAP averages the last 60s, so it moves
-# ~1/sqrt(3) as much as spot over that minute; a small lead at T+240 holds far
-# more often than a spot-vol pricer assumes. P(leader wins | elapsed bucket,
-# |gap| bucket), gap = projected TWAP vs price_open, feed 2s stale, fit on 2008
-# BTC windows 09-22..09-29. Out-of-sample check (table fit days 4-7 ago, tested
-# on real Polymarket taker-BUY fills of the last 3 days, first per window, fee-
-# net): edge>0.10 -> n=166, +$0.22/$1, positive all 4 days; independent ask
-# snapshots (pm_window_ask_samples) edge>0.10 n=7, WR 86% at avg ask 0.60.
-# Leader side only (trailing side was -$0.01). NOT family-wise clean (4
-# thresholds tried, z~2): capped $1 bet with a small ledger, not proven edge.
 TWAP_EDGE_GAP_EDGES = (0.0, 0.25, 0.5, 1.0, 2.0, 3.0, 5.0)
 TWAP_EDGE_P = {
     240: (0.612, 0.703, 0.821, 0.830, 0.939, 0.978, 0.995),  # 1-2bp 0.910->0.830 (14 Oct 2026: measured 48/58=83%, CI 71-90%; live 3/6)
@@ -3780,7 +2983,6 @@ def chainlink_recent_momentum(secs=6):
     Sourced from the chainlink_prices collector (~1 obs/sec), not REST: a momentum
     read needs two points in time and the /reports/latest endpoint only gives the
     newest one. Same 4dp precision as before — over 6s BTC often moves a single
-    $0.01 tick (0.0015bps at $65k) and round(,2) collapsed that to exactly 0.0,
     which made velocity_frac 54% zeros and destroyed it as a continuous feature.
     """
     now = time.time()
@@ -3823,12 +3025,6 @@ def chainlink_price_at(ts):
     return chainlink_db_price_at(ts)
 
 
-# CHAINLINK-ONLY ("totally delink binance from pm BTC, that is
-# the cause of wrong stakes"). Both accessors previously fell back to Binance spot /
-# Binance klines on any Chainlink error, which silently swapped the oracle mid-flight
-# — a ~$40 level offset that flips the decision direction AND the settled outcome.
-# A missing/stale PM tick returns None so callers defer; another exchange can never
-# silently stand in for the settlement reference.
 def underlying_price_now():
     """Live underlying price from Polymarket's Chainlink rebroadcast."""
     return chainlink_price_now()
@@ -3943,7 +3139,7 @@ def polymarket_resolved_outcome(slug):
         return None
 
 
-PM_RECON_START_TS = int(os.getenv("POLYMARKET_PM_RECON_START_TS", "1786370400"))
+PM_RECON_START_TS = int(os.getenv("POLYMARKET_PM_RECON_START_TS", "1_786_370_400"))
 
 
 def twap_exit_audit(leg, outcome):
@@ -4260,9 +3456,6 @@ def ensure_table():
             ("bin_mom_bps", "DOUBLE PRECISION"),   # recent ~3-6s Binance momentum (fade gate)
             ("fade_confirmed", "BOOLEAN"),         # did the lead confirm the reversal?
             ("adx_short", "DOUBLE PRECISION"),     # short-period ADX (intra-window trend)
-            # intended (pre-fill) stake in USDC — lets the dash flag a PARTIAL fill
-            # (actual stake_usd < intended) vs a full fill, independent of any later
-            # capital change (2026-07-14). Currently set on live flip legs.
             ("intended_stake_usd", "DOUBLE PRECISION"),
             # RETRY-ON-KILL instrumentation (2026-07-21). The whole point of the
             # retry is to measure the one number no table has: where the opp ask
@@ -4279,14 +3472,6 @@ def ensure_table():
             # cause — the wall (retry_ask_at_kill) moved above the cap so nothing
             # rested in range. Mirrors decision-time queue logging for FAK deaths.
             ("retry_queue_sh", "DOUBLE PRECISION"),
-            # PER-STAKE EXCHANGE RECONCILIATION (2026-07-21: "the book on
-            # exchange must be reconciled every stake"). Every real fill is checked
-            # back against Polymarket's own position + collateral, because the
-            # order RESPONSE is not proof of the book: on 07-20 a rejection wrote
-            # nothing and the dash invented a +$23.55 win, and the response's
-            # making_amount excludes the taker fee, so recorded stake ran ~6% under
-            # the actual debit. recon_ok=FALSE means our row disagrees with the
-            # exchange and the row is NOT to be trusted for P&L.
             ("entry_fee_usd", "DOUBLE PRECISION"),   # taker fee paid on entry
             ("recon_shares", "DOUBLE PRECISION"),    # shares the exchange shows
             ("recon_avg_px", "DOUBLE PRECISION"),    # exchange avg entry price
@@ -4369,7 +3554,7 @@ def ensure_table():
             ("t3_sweep_avg", "DOUBLE PRECISION"),     # modelled avg fill price
             ("t3_fill_frac", "DOUBLE PRECISION"),     # sweep_usd / ticket — THE gate
             ("t3_depth_quote_sh", "DOUBLE PRECISION"),# shares resting AT the quote
-            ("t3_depth_1c_sh", "DOUBLE PRECISION"),   # ... through quote + $0.01
+            ("t3_depth_1c_sh", "DOUBLE PRECISION"),
             ("t3_depth_cap_sh", "DOUBLE PRECISION"),  # ... through the hard 0.80
             ("t3_model_slip_bps", "DOUBLE PRECISION"),# modelled avg vs quoted ask
             # Only on legs where an order actually went to the exchange.
@@ -4514,9 +3699,6 @@ _RE_FLIP_COLS = [
     # get. Lets the dash show "ask X · Ysh" and flag no-fill/partial vs a phantom
     # ask with no depth (the recurring "no orders found to match FAK" rejections).
     "fillable_sh",
-    # Binance ~3-6s leading momentum at flip time (2026-07-14): to score whether a
-    # "Binance disagrees with the flip side" gate is +EV. Historical rows are NULL
-    # (bin_mom wasn't logged on the shadow path before) — this builds the sample.
     "bin_mom_bps",
     # opp-side book at decision (2026-07-16): the cheap side we'd BUY when
     # ask_opp is low. bid_opp + queue_opp (size a fresh maker BUY rests behind)
@@ -4601,9 +3783,6 @@ def ensure_re_flip_shadow_table():
                 PRIMARY KEY (asset, window_anchor, seq)
             )
         """))
-        # migrate the already-live table (added 2026-07-12): settle backfill makes
-        # the table self-scoring (no fragile Chainlink join); peak_bid_flip records
-        # the best exit bid seen on the flip side, to score "exit the flip early".
         for _col, _typ in (("settle_side", "TEXT"),
                            ("settle_price", "DOUBLE PRECISION"),
                            ("flip_won", "BOOLEAN"),
@@ -4856,7 +4035,7 @@ class LiveExecutor:
 
     async def usdc_balance(self):
         """USDC (collateral) balance in dollars on the funded deposit wallet, else
-        None. `balance` is in 6-dp base units (59719563 == $59.72)."""
+        None. `balance` is in 6-dp base units."""
         try:
             ba = await self.c.get_balance_allowance(asset_type="COLLATERAL")
         except Exception:
@@ -4900,7 +4079,6 @@ class LiveExecutor:
         follow-up positions query: for a BUY, `taking_amount` = outcome shares
         received and `making_amount` = USDC paid. list_positions() lags the FAK
         fill by enough that querying it here returned 0 — mis-recording a real
-        2.04sh live fill as 0sh/$0 (which would also skip hold-to-settle redeem).
         Falls back to position_avg only if the response carries no fill amounts.
 
         On a connection-shaped failure (the relay box itself is unreachable, not a
@@ -5017,7 +4195,6 @@ class LiveExecutor:
 
     async def redeem(self, condition_id):
         """Redeem a SETTLED winning position → USDC (the payout half of hold-to-
-        settle; winning outcome tokens redeem at $1, no taker fee). Returns
         (ok, err). Safe to call even if Polymarket's auto_redeem_operator already
         swept it — the CTF call just reverts and we report it (not fatal). Retries
         once through the fallback relay on a connection-shaped failure."""
@@ -5549,7 +4726,6 @@ class Bot:
         one pool, e.g. ['fade','hfade']. = base share + that group's realized P&L
         SETTLED before TODAY's 00:00 UTC (scoped to the current run). It STEPS only at
         UTC midnight and is FIXED intraday, so the whole day sizes off one locked
-        figure: e.g. $5 base + the +$6 booked by yesterday's close → $11 held all of
         today; at the next 00:00 it rolls forward again. Floored at 0."""
         rs = get_run_start()
         midnight = datetime.now(timezone.utc).replace(
@@ -6048,37 +5224,11 @@ class Bot:
         if ask is None or ask <= 0 or ask >= 1:
             return 0.0, 0.0
         if shadow_challenger and book == "t3":
-            # Flat $1 model ticket: sub-dollar rows round both their profit and
-            # loss to $0.00 on the card and one transient zero bankroll even
-            # produced a bogus zero-ticket "fill".  Shadow has no exchange/wallet
-            # constraint, so keep its measurement notional deterministic.  This
-            # branch never funds or authorizes a real order.
             stake_usd = max(0.0, BTC_T3_SHADOW_STAKE_USD)
             if stake_usd <= 0:
                 return 0.0, 0.0
             return stake_usd / ask, stake_usd
-        # T3 BANK BOOK sizing (PM_T3_BANKBOOK_FILTERS.md §3), used when the entry
-        # came through t3_book_ok(). stake = clamp(k x bank, $1 floor, ceiling).
-        #   • k = 20%: the fixed-fraction sweep peaks near 28%, but past 20% the
-        #     drawdown climbs faster than the return (33% earns LESS than 25%).
-        #   • $1 floor: PM's minimum order. 20% of a $1 bank is $0.20 and would
-        #     never be sendable, so the book bets a flat $1 until its own bank
-        #     clears $5 and the fraction takes over. Same shape as
-        #     SWINGFADE_MIN_STAKE — a floor, not a target.
-        #   • $50 ceiling: a DEPTH limit, not a risk preference. Median top of book
-        #     is ~122sh ≈ $85 at ask 0.70; only 64% of windows fill $50 whole.
-        # Bank is self.bankroll_total, the t3 book's own compounding pool — separate
-        # from the swingfade/oppfade daily capital even though both spend the same
-        # PM wallet. Deliberately NOT breakeven-gated on tier_acc: Stage 2's per-tier
-        # be_wr caps already did that, and the legacy test would veto the whole book.
         if book_gated and book == "t3":
-            # NO bank-affordability test, deliberately: T3_CAPITAL_SHARE is 0.0, so
-            # bankroll_total starts at $0 and IS the book's P&L. Gating the $1 floor
-            # on the bank covering it would mean the book could never place its first
-            # bet. The books are separately ACCOUNTED but share one PM wallet (
-            # 2026-07-29), so the real constraint is the wallet, not the book share.
-            # The arithmetic lives in t3_book_stake_for() so the dash publishes the
-            # number we actually bet instead of recomputing the formula inline.
             if t3_compound_on():
                 stake_usd = self.t3_compound_stake_for()
             else:
@@ -6274,9 +5424,6 @@ class Bot:
                                   if (_cmb is not None and dbps) else None)
         except Exception:
             p["velocity_frac"] = None
-        # LATEST RAW TICK vs open (signed bps, like dbps). Feeds the T3 last-tick
-        # gate: the TWAP move lags ~30s, and 08-23..09-28 in-band T3 went 35% WR
-        # (n=17) when this had already crossed back through the open vs 74% (n=42).
         _lt_px = await _offload(latest_tick_price)
         p["last_tick_bps"] = (round((_lt_px - w["price_open"]) / w["price_open"] * 1e4, 3)
                               if _lt_px is not None else None)
@@ -6389,10 +5536,6 @@ class Bot:
             p["reason"] = (f"ask too high for hard T3 cap ({best_ask:.2f} > "
                            f"{_t3_hard_ceil:.2f})")
             return p
-        # A falling continuation-token ask between the cached decision and the
-        # executable REST touch is signal invalidation, not beneficial slippage.
-        # Post-boundary live audit: drops >5c were 0/6; retain as an execution
-        # safety gate while the frozen directional rule runs at $1 probe size.
         if (T3_FIRST_PRINCIPLES and not _t3_shadow
                 and not t3_live_ask_ok(_t3b_ask, best_ask)):
             _signal_label = (f"{_t3b_ask:.2f}" if isinstance(_t3b_ask, (int, float))
@@ -6469,16 +5612,6 @@ class Bot:
             if shares <= 0:
                 p["reason"] = f"breakeven/size floor (ask {best_ask:.2f} vs acc {acc:.2f})"
                 return p
-        # Model the live FAK as a DOLLAR sweep of the real ask ladder and judge it
-        # on the fraction of the TICKET filled. See T3_PAYUP for why the old
-        # `filled < MIN_SHARES` test was an ask<=0.20 ceiling rather than a depth
-        # check. `t3_cap` is BOTH the modelled limit and the limit the order
-        # actually carries downstream — they were allowed to diverge before (the
-        # model priced the touch, the FAK was free to sweep to 0.80), and all three
-        # live t3 fills came in worse than modelled because of it: 0.20->0.24,
-        # 0.15->0.26 and 0.19->0.59, the last turning a $1/5.26sh ticket into
-        # 1.69sh. Every input and output here is stamped onto the row (staked or
-        # not) by _stamp_signal, so a refusal is diagnosable from a SELECT.
         _t3_exec_ceiling = 0.99 if _t3_shadow else (
             T3_ASK_CEIL if T3_ASK_CEIL is not None else MAX_ENTRY_ASK)
         t3_cap = min(best_ask + T3_PAYUP, _t3_exec_ceiling)
@@ -6777,7 +5910,6 @@ class Bot:
         call, record the flipped side + the OBSERVED ask on it. Backtest says these
         flips are ~70% right (T+3 ~30% on the same windows) but are thrown away by
         the WEAK/MODERATE no-stake filter; this captures the real flip-side ask so
-        we can score whether staking them is +EV. Pure logging: never stakes, never
         mutates trading state. Deduped on (flip_side, tier); fires while flat in the
         RE window regardless of the entry cap. plan_entry is cheap here (a no-stake
         tier returns before any REST book fetch; asks come from the WS cache)."""
@@ -7099,25 +6231,6 @@ class Bot:
                       f"-> sweep {_sb_frac:.0%} · {_sb_place_why}",
                       flush=True)
 
-        # LIVE CHEAP-OPP FADE ORDER (2026-07-20). The book carries the ENTIRE
-        # bankroll now; every other book is at 0.00. We BUY the cheap OPPOSITE side of
-        # the flip and HOLD TO SETTLE — no exit, no salvage (bail rules are refuted on
-        # this market: the winners ARE the hard reversals and at +30s a winner and a
-        # loser look identical).
-        #
-        # The gate below is the scored cohort at the single 0.16 cap the scorer now
-        # shares (75 OOS windows, 20.0% vs ask 11.1%, +8.9pp, p=0.02). The
-        # pre-registration itself ran at 0.15 (+9.2pp, p=0.02, n=67) — that
-        # distinction lives in the scorer's PROVENANCE docstring and is the reason
-        # this book is believable where the flip was not.
-        #
-        # ONE ATTEMPT PER WINDOW, at the earliest qualifying seq — matching the
-        # scorer's dedup. `open_leg is None` covers a FILLED bet; `oppfade_done`
-        # covers a rejected one (07-20: open_leg alone let a kill leave the window
-        # open to re-fire at a later, unscored seq). Runs BEFORE the flip block
-        # because that block returns early on its own skip gates.
-        # ADX gate: asymmetric slope band + flat-band + retrace cap. See
-        # oppfade_adx_ok() — one definition, shared with the dashboard scorer.
         _adx_ok, _adx_why = oppfade_adx_ok(_adx_sl, retrace,
                                            int(now - w["window_anchor"]))
         # Gate and LIVENESS are split (2026-07-26) so a DISARMED book still leaves a
@@ -7176,21 +6289,11 @@ class Bot:
             _cb_active = _cb_stake is not None
             if _cb_active:
                 stake_usd = _cb_stake
-            # FLOOR at PM's $1 minimum (a sub-$1 fraction used to SILENTLY skip the
-            # window — no order, no row, no log); never exceed the live wallet.
             if stake_usd < MIN_ORDER_USD and not _cb_active:
                 stake_usd = MIN_ORDER_USD
             _wallet = self._live_usdc if self._live_usdc is not None else _cap
             if stake_usd > _wallet:
                 stake_usd = round(_wallet, 2)
-            # LOUD ALERT on the residual silent-skip (2026-07-22). The $1 floor above
-            # is undone by the wallet clamp whenever the live USDC balance is under
-            # MIN_ORDER_USD, which lands us back on the ORIGINAL bug: a fully
-            # qualifying cohort window produces no order, no row and no log line.
-            # That failure mode cost two 12.5x winners on 07-20 11:00 and 07-22 04:25
-            # and was invisible for two days precisely because it printed nothing.
-            # Never let this branch be silent again — if the book cannot bet its own
-            # cohort, that is the single most expensive fact of the session.
             if stake_usd < MIN_ORDER_USD:
                 print(f"[{datetime.now(timezone.utc):%H:%M:%S}] *** OPPFADE MISSED "
                       f"COHORT WINDOW *** {w['slug']} seq={seq} ask {ask_opp:.3f} "
@@ -7278,13 +6381,6 @@ class Bot:
                           f"{retry_ask_at_kill}, {_rq}, rt {retry_rt_s}s) -> "
                           f"{'FILLED' if ok else 'KILLED AGAIN'}", flush=True)
                 if not ok:
-                    # RECORD THE REJECTION (2026-07-20). A failed order used to write
-                    # nothing at all — so the dash, seeing no real leg for the window,
-                    # fell back to its MODELLED leg and reported the bet as if it had
-                    # been placed. On 07-20 09:08:52 that printed a +$23.55 "win" for
-                    # an order the exchange killed on FAK no-match. A non-staked leg
-                    # here claims the window for the real book, so the model is
-                    # dropped and the row renders NO FILL with the ask + depth we saw.
                     leg = self._new_leg(w, len(w["legs"]), is_t3=False)
                     await _offload(self._stamp_signal, leg, p)
                     leg["predicted_side"] = "Down" if fside == "Up" else "Up"
@@ -7506,10 +6602,6 @@ class Bot:
                           flush=True)
             else:
                 w["swingfade_done"] = True          # one attempt per window, earliest seq
-                # BOUNDED $1 LIVE-TEST batch: when a batch is configured, a live fire uses
-                # the $1 test stake; a configured-but-SPENT batch must not keep placing
-                # real money if the toggle lags a tick before the auto-disarm lands, so
-                # treat a spent batch as SHADOW. See _swingfade_test().
                 _sf_test_on, _sf_test_stake, _sf_test_max, _sf_test_cnt = _swingfade_test()
                 if _sf_live and _sf_test_max > 0 and not _sf_test_on:
                     _sf_live = False
@@ -7522,7 +6614,7 @@ class Bot:
                            else self._live_usdc if self._live_usdc is not None
                            else self.oppfade_base)
                 if _sf_live and _sf_test_on:
-                    _sf_stake = _sf_test_stake          # bounded live-test: $1/order
+                    _sf_stake = _sf_test_stake
                 else:
                     _sf_stake = swingfade_stake_for(_sf_cap)
                 _cb_stake = crossbook_stake_for("swingfade", self._live_usdc)
@@ -7564,9 +6656,6 @@ class Bot:
                         # window. Behaviour here is otherwise unchanged.
                         w["hold_legs"].append(_sf_leg)
                         w["staked_count"] += 1
-                        # reconcile this stake against the exchange (detached). Wired
-                        # 2026-07-25: swingfade had been the ONLY live book without it,
-                        # so recon_* was NULL on every real leg.
                         asyncio.create_task(self._reconcile_stake(
                             _sf_leg, opp_token, sh or 0.0))
                     else:
@@ -7631,18 +6720,6 @@ class Bot:
                       f"${_sf_leg.get('stake_usd') or 0:.2f} · {_sf_place_why}",
                       flush=True)
 
-        # LIVE FLIP ORDER (2026-07-13): the shadow row above is ALWAYS
-        # recorded. Separately, the flip book places a REAL taker BUY on the flip
-        # side when EITHER (a) the `flip_live` book toggle is on — a continuous live
-        # flip book, sized off flip_capital()×FLIP_STAKE_FRAC, one entry per window
-        # (held to settle) — OR (b) a `flip_live_oneshot` is armed while the toggle
-        # is off: ONE small USDC-sized plumbing order that auto-disarms. Both fire on
-        # the FIRST distinct flip while flat and set open_leg so this runs once/window.
-        # The calendar veto is applied to the one-shot as well as to the book, and
-        # the one-shot's "toggle is off" precedence is read off the TOGGLE, not off
-        # the vetoed value: otherwise a blocked Saturday would flip `flip_live` False
-        # and thereby ARM an idle one-shot that the live book had been suppressing —
-        # a calendar gate that lets real money through is worse than no gate.
         _flip_dow_ok = dow_stake_ok(w["window_start_utc"])[0]
         flip_live = _book_live("flip", False) and _flip_dow_ok
         flip_oneshot = (not _book_live("flip", False)) and _flip_dow_ok and _oneshot_armed("flip")
@@ -7687,19 +6764,6 @@ class Bot:
                 stake_usd = round(self.flip_base * FLIP_STAKE_FRAC, 2)
                 if stake_usd < MIN_ORDER_USD:
                     return                       # below PM order floor — skip this flip
-            # The flip's entry rule is a validated PRICE CAP, not a slippage
-            # tolerance (2026-07-15): a fill at 0.50 pays 2x, so ANY fill
-            # <= FLIP_STAKE_MAX_ASK is the acceptable win — send at the cap and
-            # take whatever the book gives. FAK sweeps from the best ask upward,
-            # so a 0.38 book still fills at 0.38; the cap only stops us walking
-            # away from 0.41-0.50 fills that are +EV by the same sweep. The old
-            # ask+BUY_SLIP rule was wrong at BOTH ends — it refused that headroom
-            # (ask 0.38 -> limit 0.41) AND let an ask at the cap fill at 0.53,
-            # inside the 0.53-0.58 dead zone. No resend on a no-match kill: the
-            # limit is already the cap, so a retry buys no better price and would
-            # fill preferentially when the flip-side price is falling BACK under
-            # 0.50 — i.e. when the market is turning against the flip we called.
-            # One-shot plumbing orders bypass the gate, so they keep ask+slip.
             flip_cap = FLIP_STAKE_MAX_ASK if flip_live else None
             avg, sh, ok, err = await self.executor.buy(
                 flip_token, stake_usd, ask_flip, max_price=flip_cap)
@@ -8298,13 +7362,6 @@ class Bot:
             # exists to avoid, and it would silently contaminate the dataset.
             w["early_maker_probed"] = True
             if _em_elapsed <= EARLY_MAKER_PROBE_S + EARLY_MAKER_PROBE_MAX_LATE:
-                # Probe BOTH sides off w's tokens, NOT p["token"] -- p["token"] is
-                # only populated once the signal QUALIFIES, so on the quiet early
-                # book this probe exists to measure it is always None. Both sides
-                # also give the quantity that actually matters: resting on both
-                # costs bid_up+bid_down (~0.99) and pays exactly $1, so the sum is
-                # the real maker capture (~the spread). One side alone just
-                # measures whichever way BTC happened to drift.
                 for _side, _tok, _bid, _ask in (
                         ("Up", w.get("up_token"), p.get("bid_up"), p.get("ask_up")),
                         ("Down", w.get("down_token"), p.get("bid_down"), p.get("ask_down"))):
@@ -8508,8 +7565,6 @@ class Bot:
                 favg, ffilled = walk_fill(oa, fsh)
                 if favg is None or ffilled < MIN_SHARES:
                     return
-                # maker-preferred fade (FADE_MAKER) rests at the bid ($0 fee);
-                # else taker at the walk-fill ask.
                 entry_px = opp_bid if FADE_MAKER else favg
                 # ONE-SHOT LIVE test override (default OFF): normally fade is model-
                 # only when FADE_SHADOW is on, but an armed `fade_live_oneshot` lets
@@ -8745,24 +7800,6 @@ class Bot:
         if leg is None:
             return
         if leg.get("book") in ("flip", "oppfade", "swingfade"):
-            # flip (plumbing one-shot), oppfade (the cheap-opp fade book) and
-            # swingfade are pure hold-to-settle: no TP/SL/reversal exit — ride to
-            # the window boundary where settle() books P&L and enqueues the redeem
-            # on a win.
-            # oppfade MUST be here: it buys at ask<=0.16, so best_bid sits under
-            # SL_BID (0.30) from the first tick and the generic path would dump it
-            # at market seconds after entry AND clear open_leg (freeing the
-            # one-stake-per-window guard). Bail rules are refuted on this book.
-            # swingfade MUST be here for the SAME reason and was MISSING until
-            # 2026-07-25: it buys at ask <= SWINGFADE_ASK_MAX, so the bid is
-            # under SL_BID at the INSTANT OF FILL on 47/47 historical fires — the
-            # generic path made it a fill-triggered exit, not a risk exit. The
-            # 07-25 12:38 live leg was stopped 6.6s after entry (0.130 -> 0.110);
-            # the two earlier live legs fired the same SL and only survived because
-            # the sell was rejected. A/B over the re_flip_shadow replay (n=47, live
-            # gate): HOLD +$35.99 vs SL -$8.44 per $1 staked (+9,453 bps/trade,
-            # bootstrap P(HOLD>SL)=98.7%); breakeven WR 15.5% vs observed 27.7%.
-            # See [[project_pm_swingfade_book]].
             return
         if HOLD_TO_SETTLE and leg.get("book") == "t3":
             # Literal hold-to-settlement: no TP, SL, reversal, or late bail. The
@@ -8771,9 +7808,6 @@ class Bot:
             # PM's resolved outcome now closes/reconciles the leg in settle().
             return
         if leg.get("book") in ("fade", "hfade"):
-            # SALVAGE EXIT: normally held to settle, but if the reversal is failing
-            # (fade token bid dropped below FADE_SL_FRAC of entry) sell at market to
-            # save the remaining premium rather than ride to $0.
             if FADE_SL_FRAC <= 0:
                 return
             # grace window: ignore first-tick noise for the first GRACE seconds
@@ -8836,12 +7870,6 @@ class Bot:
         # reaches the settlement price.
         dbps_now = (price_now - w["price_open"]) / w["price_open"] * 1e4
         reversed_against = _rev(dbps_now)
-        # HOLD-TO-SETTLE (t3 continuation only): the +EV is realized at the 5-min
-        # boundary, so skip the noise-triggered SL / SL_REVERSAL and ride to
-        # settlement — EXCEPT the late-window BAIL, which stays ACTIVE (it fires on a
-        # REAL late reversal — the feed disagrees at the close — not intra-window
-        # noise, so it recovers reversal-losses without cutting winners). A HIGH-bid TP
-        # also fires (lock a near-certain win). Fade legs handled above.
         hts = HOLD_TO_SETTLE and leg.get("book") == "t3"
         bail_bps = HTS_BAIL_MIN_BPS if hts else LATE_BAIL_MIN_BPS
         late = (w["expiry"] - now) <= LATE_BAIL_S
@@ -8914,7 +7942,6 @@ class Bot:
                 avg, _ = walk_fill(bids, leg["shares"])
                 exit_px = avg if avg is not None else best_bid
             elif MAKER_MODE:
-                # dry-run maker: modelled fill resting at the ask ($0 fee)
                 exit_px = best_ask
                 if SHADOW_FILL and self.bookfeed is not None:
                     asyncio.create_task(self._shadow_fill_log(
@@ -9138,15 +8165,6 @@ class Bot:
             _held = leg is w["open_leg"] or any(
                 leg is h for h in w.get("hold_legs") or ())
             if _held and leg["status"] == "OPEN":
-                # held to expiry -> resolves on-chain. LIVE: winning tokens are
-                # redeemed via the _redeem_q → executor.redeem() sweep below (or
-                # Polymarket's auto_redeem_operator). pnl here is the correct
-                # economic result once redeemed at $1/share.
-                # Per-book fee economics live in hold_to_settle_pnl() (extracted
-                # 2026-07-30 so _settle_deferred books stuck rows identically —
-                # oppfade's and swingfade's entry-fee terms were each added here
-                # after a wallet mismatch, and one drifting copy would reintroduce
-                # exactly that class of bug).
                 won = leg["hit"] is True
                 payout = 1.0 if won else 0.0
                 leg["exit_reason"] = "SETTLE_WIN" if won else "SETTLE_LOSS"
@@ -9156,17 +8174,10 @@ class Bot:
                     leg.get("book"), leg["entry_price"], leg["shares"], won,
                     fade_maker=leg.get("_fade_maker", False))
                 leg["status"] = "CLOSED"
-                # LIVE hold-to-settle payout: a winning REAL t3 position must be
-                # redeemed on-chain to realise $1/share. Enqueue for the async loop
-                # to redeem (fade legs are shadow/not real → skipped). No-op if
-                # Polymarket's auto_redeem_operator already swept it.
                 if (won and self.live and TWO_BOOK
                         and leg.get("book") in TAKER_HOLD_BOOKS
                         and w.get("condition_id")
                         and not w.get("redeem_enqueued_at_expiry")):
-                    # swingfade added 2026-07-25 — it was NOT in this tuple, so the
-                    # 07-25 08:33 winner (+$3.35) was never enqueued and depended on
-                    # Polymarket's auto_redeem_operator to turn shares into USDC.
                     self._redeem_q.append(
                         (w["condition_id"], w["slug"], 0, 0.0))
                 print(f"[{datetime.now(timezone.utc):%H:%M:%S}] SETTLE {w['slug']} "
@@ -9457,9 +8468,6 @@ class Bot:
                 }
         except Exception:
             live_book = None
-        # DAILY-LOCKED oppfade sizing figures for the dash cards (2026-07-22):
-        # capital = 00:00-UTC exchange snapshot; usable = 2/3; stake = 10% of usable,
-        # floored at the $1 PM minimum. Mirrors the live sizing in tick()/the gate.
         _oppfade_daily_cap = (self._daily_capital if self._daily_capital is not None
                               else oppfade_capital())
         _oppfade_usable = _oppfade_daily_cap * OPPFADE_USABLE_FRAC
@@ -9667,9 +8675,6 @@ class Bot:
                               "swingband_21_25", "swingband_25_30",
                               "swingband_30_40", "swingband_40_50")},
                 "swingband_shadow_stake": SWINGBAND_SHADOW_STAKE_USD,
-                # Actual cross-book stake configured for each band. The dashboard
-                # previously showed the legacy $10 shadow-model ticket even while
-                # every band was LIVE at its real $1 stake.
                 "swingband_stake": {
                     s["book"]: float(get_config(f"{s['book']}_stake_usd",
                                                 SWINGBAND_SHADOW_STAKE_USD)

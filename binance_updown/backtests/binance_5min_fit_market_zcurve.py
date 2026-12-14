@@ -3,8 +3,6 @@
 zm piecewise-linear through knots at bps [0,2,4,6,8,10], zm(0)=0 fixed,
 zm clamped flat above 10 (no favored data beyond 9.2bps).
 
-Fit on favored-side rows (n=81). Validate on: losing-side rows (p_fav ~=
-1 - p_obs, bid-biased so expect obs slightly BELOW model), near-even rows,
 and report old-model comparison. Coordinate-descent on knot values.
 """
 import csv, math, os

@@ -22,17 +22,17 @@ def test_official_open_differs_from_raw_reconstruction(monkeypatch):
                                      'finalPrice': 82949.3668662837}))
     monkeypatch.setattr(pm.requests, 'get', get)
     monkeypatch.setattr(pm, 'chainlink_price_at', lambda *a: pytest.fail('raw fallback'))
-    assert pm.underlying_price_at(1791446100) == 82952.67554140369
-    assert pm.polymarket_window_reference(1791446100)['price_settle'] == 82949.3668662837
+    assert pm.underlying_price_at(1_791_446_100) == 82952.67554140369
+    assert pm.polymarket_window_reference(1_791_446_100)['price_settle'] == 82949.3668662837
     assert get.call_count == 1
-    assert 'btc-updown-5m-1791446100' in get.call_args.args[0]
+    assert f'btc-updown-5m-{1_791_446_100}' in get.call_args.args[0]
 
 
 @pytest.mark.parametrize('value', [None, 0, -1, 'nan', 'inf', True, 'invalid'])
 def test_missing_or_invalid_official_open_refuses_fallback(monkeypatch, value):
     monkeypatch.setattr(pm.requests, 'get', lambda *a, **k: response({'priceToBeat': value}))
     monkeypatch.setattr(pm, 'chainlink_price_at', lambda *a: pytest.fail('raw fallback'))
-    assert pm.underlying_price_at(1791446100) is None
+    assert pm.underlying_price_at(1_791_446_100) is None
 
 
 def test_open_only_cache_refreshes_for_final_and_preserves_on_outage(monkeypatch):
