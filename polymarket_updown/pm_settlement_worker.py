@@ -77,7 +77,6 @@ async def _stage(bot, module, name, operation):
                       duration_ms=(time.perf_counter() - started) * 1000,
                       decision_ticks_during_stage=state.get('decision_ticks', 0)-tick_start)
         event = dict(event='background_stage', stage=name, at=time.time(), **health)
-        # File writes and fsync never run on the decision event loop.
         async with bot._pm_settlement_publish_lock:
             await asyncio.to_thread(_persist, copy.deepcopy(state), event)
 

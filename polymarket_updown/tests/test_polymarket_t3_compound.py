@@ -52,7 +52,7 @@ def test_peak_never_moves_backward():
     stake, new_peak, halt, _ = decide(50.0, 200.0, divisor=5.67,
                                        depth_cap=79.59, min_stake=1.0,
                                        dd_halt_units=999.0)  # halt disabled
-    assert new_peak == 200.0                     # peak holds, does not chase bankroll down
+    assert new_peak == 200.0
     assert stake >= 1.0
 
 

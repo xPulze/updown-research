@@ -302,7 +302,6 @@ def read_samples():
                     continue
     except FileNotFoundError:
         pass
-    # A restart must not multiply the weight of the same sample bucket.
     unique = {(r['anchor'], int(r['elapsed']) // 10): r for r in historical}
     return list(unique.values())
 

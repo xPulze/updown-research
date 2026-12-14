@@ -57,14 +57,6 @@ from zoneinfo import ZoneInfo
 
 sys.path.insert(0, ".")
 import config as _C  # noqa: E402 — DB creds for the tick-history mirror
-# NOTE (2026-07-04): liq_state is no longer imported here. Its in-memory
-# buffer only lazy-loads Postgres ONCE per process and is otherwise fed by
-# dashboard.py's live push() — which never runs in this process, so a few
-# minutes after every monitor restart snapshot_windows() saw an empty
-# window and liq_imbalance_300s/900s persisted as 0.0 (or a degenerate ±1
-# right after a restart, when only startup-loaded events were in range).
-# The monitor now queries the liquidations table directly at decision time
-# (liq_imbalance_from_pg below).
 
 SYMBOL = "BTCUSDT"
 BASE = "https://api.binance.com"
@@ -160,23 +152,10 @@ DECISION_OFFSET_MIN = 3    # T+3 (the validated decision point)
 EXPIRY_OFFSET_MIN = 5       # T+5
 ALERT_MIN_BPS = 2.0
 
-# Early-exit warning (added 2026-07-05, the owner: "if the prediction is going
-# wrong... give an early exit alert so some loss can be saved"). Once a
-# window has been staked, if the live price reverses back through price_T
-# and continues this many bps PAST it on the wrong side, that's a strong
-# signal the T+3 continuation call is failing mid-flight — fire once
-# (console + Telegram + dashboard) so the owner can manually exit the position
-# before expiry instead of riding it to a full loss. Not itself validated
-# against a backtest (there's nothing to backtest — it's a manual-exit aid,
-# not a new stake decision), so the bar is set well above normal noise
-# around price_T (ALERT_MIN_BPS=2.0 is the floor for even considering a
-# stake) rather than tuned to any target hit rate.
 EARLY_EXIT_MIN_REVERSAL_BPS = 4.0
 
 FAST_MOVE_ALERT_ENABLED = os.getenv("BINANCE_FAST_MOVE_ALERT_ENABLED", "1") not in ("0", "false", "False", "")
 
-# (seconds_left_floor, required_delta_usd) — first matching row (by descending
-# seconds-left floor) wins. secs_left >= 150 has no row -> never fires.
 FAST_MOVE_DELTA_BANDS = [
     (90.0, 60.0),   # 90-150s left
     (30.0, 50.0),   # 30-90s left
@@ -195,21 +174,6 @@ def required_fast_move_delta(secs_left):
             return delta
     return None
 
-# Mid-window dwell trigger (added 2026-07-03) — for windows that DON'T
-# already qualify for a tier at the T+2 snapshot (that case is handled by
-# the T+2-exact early path, see make_stake_decision()), check continuously
-# between T+2 and T+3 whether the move crosses the lowest stake-eligible
-# floor (MODERATE, 4bps) and HOLDS the same sign for DWELL_SECONDS before
-# firing early. Backtested against the full window population (not just
-# ones known to already qualify by T+3, to catch false positives that
-# stabilize briefly then fizzle): 30s dwell gave 48 early fires at 89.6%
-# accuracy (vs 81.7% baseline for this same population waiting to T+3),
-# saving ~16s on average, with 85% of those fires being trades that would
-# have been staked at T+3 anyway. Shorter dwells (10-20s) catch more but at
-# a real (if small) accuracy cost; longer dwells barely save any time. This
-# is a thinner, noisier sample (~4 days of tick history) than the T+2-exact
-# path, so treat 30s as a starting point, not a permanently fixed constant —
-# revisit once more data accumulates.
 DWELL_FLOOR_BPS = 4.0       # MODERATE's floor -- lowest stake-eligible threshold
 DWELL_SECONDS = 30
 
@@ -221,10 +185,6 @@ LATE_HOLD_SECONDS = 20
 LATE_TRIGGER_BACKTEST_ACC = 0.798
 LATE_STAKE_PCT = 0.01
 
-# Binance Event Contracts are filled manually and, in practice, the Buy
-# button/order is no longer actionable once the favoured-side ask moves above
-# 0.85. The exchange does not expose that ask via API, so apply the cap to the
-# model-implied ask (1 / (1 + payout)) for every suggested-stake leg.
 MAX_MANUAL_ASK = float(os.getenv("BINANCE_MAX_MANUAL_ASK", "0.85"))
 LATE_MIN_ACTION_SECONDS = 45
 
@@ -258,9 +218,6 @@ CONTINUATION_STAKE_ENABLED = os.getenv("BINANCE_CONTINUATION_STAKE_ENABLED", "1"
 FADE_ELAPSED_MIN_SEC = float(os.getenv("BINANCE_FADE_ELAPSED_MIN_SEC", "180"))
 FADE_CHEAP_ASK_MIN = 0.03
 FADE_CHEAP_ASK_MAX = float(os.getenv("BINANCE_FADE_CHEAP_ASK_MAX", "0.16"))
-# Sign must hold this long before firing — same anti-noise device as the other
-# legs. 10s matches VALUE_DWELL_SECONDS; not independently tuned (tuning it on
-# the same 14 days would be the re-fit this block already refuses).
 FADE_DWELL_SECONDS = 10.0
 FADE_STAKE_PCT = float(os.getenv("BINANCE_FADE_STAKE_PCT", "0.01"))
 # A fade needs less lead time than a continuation bet (it is the side the
@@ -287,18 +244,6 @@ _x = os.getenv("BINANCE_FADE_CROSS_EXCLUDE", "2").strip()
 FADE_CROSS_EXCLUDE = int(_x) if _x else None
 
 
-# Two-sided spread charged on the cheap side. The naive model cheap ask is
-# 1 - p_favoured, which silently assumes BOTH sides sum to exactly 1.00 — a
-# costless book that does not exist anywhere. Measured on 246,494 real
-# two-sided snapshots of a comparable 5-min BTC binary (Polymarket, 14 days):
-# ask_up + ask_down = 1.0108 mean, 1.0100 median, p99 1.0300. 0.011 is that
-# median excess, charged in full to the side we buy (conservative: it is
-# really split across both sides).
-#
-# This is NOT cosmetic. It is the difference between a fade edge of +31% and
-# one of roughly +15%, and the whole idea breaks even at a total spread of
-# 1.034. Binance's own spread has never been measured; if it is wider than
-# PM's, this constant is the single number to correct.
 FADE_SPREAD_ADJ = float(os.getenv("BINANCE_FADE_SPREAD_ADJ", "0.011"))
 
 
@@ -374,7 +319,7 @@ def fill_probability(ask, seconds_remaining):
     return p, label
 
 T2_FILTER_ENABLED = os.getenv("BINANCE_T2_BACKWARD_FILTER_ENABLED", "0") not in ("0", "false", "False", "")
-T2_BACKWARD_DWELL_SECONDS = 30.0  # floor must have been held this long pre-T+2
+T2_BACKWARD_DWELL_SECONDS = 30.0
 T2_MAX_RETRACE_BPS = 5.0          # max giveback from the favorable extreme
 # The study measured the backward hold against the flat STRONG entry floor
 # (8bps) for ALL STRONG+ fires — NOT each tier's own floor (a 12bps move
@@ -411,7 +356,7 @@ def min_expected_return():
     IMPORTANT, and the reason this is a floor rather than an edge test: on
     post-refit data the T+3 continuation leg has essentially no edge left
     function decides whether a signal is worth a human's attention, NOT
-    whether it is profitable. Do not read a passing window as a good bet."""
+    whether it is profitable. A passing window is not necessarily a good bet."""
     if MIN_EXPECTED_RETURN_USDT is not None:
         return MIN_EXPECTED_RETURN_USDT
     return max(0.10, MIN_EXPECTED_RETURN_FRAC * BANKROLL_USDT)
@@ -1437,9 +1382,6 @@ BACKTEST_ACC_BY_TIER = {label: sum(accs) / len(accs) for label, accs in _tier_ac
 TIER_MIN_FLOOR = {}
 for _floor, _label, _acc in TIERS:
     TIER_MIN_FLOOR[_label] = min(TIER_MIN_FLOOR.get(_label, _floor), _floor)
-# WEAK-EDGE isn't in TIERS (tier_for must keep returning WEAK for the band —
-# the rebrand happens in make_stake_decision only when the filter passes);
-# registered here so the auto-gate/rolling-accuracy machinery covers it.
 BACKTEST_ACC_BY_TIER[WEAK_EDGE_LABEL] = WEAK_EDGE_BACKTEST_ACC
 
 # tier -> {"enabled": bool, "acc": float|None, "n": int|None}
@@ -1756,30 +1698,6 @@ def assumed_payout_for(label):
     return (1.0 - backtest_acc) / backtest_acc
 
 
-# Time-aware payout (added 2026-07-03). The flat assumed_payout_for() above
-# treats every decision as if it fired exactly at the T+3 checkpoint (120s
-# before expiry) — but decisions actually fire at T+2 (180s left), mid-window
-# dwell (~120-180s), T+3 (120s), and now the late trigger (~10-90s), and ~20
-# real app observations confirmed the market's actual price for the SAME bps
-# move varies a lot with time remaining (a 4bps move at 200s left priced
-# ~0.69; the same-size move at 30s left priced ~0.95).
-#
-# Calibration: interpolate z(bps) = Phi^-1(backtest_acc) directly through the
-# 7 already-validated TIERS points (measured at tau=120s over 14-18 months)
-# rather than fitting one global sigma — a single Brownian sigma was tried
-# first and failed its own sanity check (per-tier implied sigmas spread 4x,
-# 0.37 at 2bps to 1.48 at 30bps: big partial moves continue disproportionately
-# more often than a random walk predicts, i.e. real momentum, so no single
-# diffusion constant fits). Interpolating z keeps the validated bps->accuracy
-# curve EXACT at tau=120s and applies the standard Brownian sqrt-time scaling
-# only across the one dimension (time remaining) that the backtest never
-# varied: z(bps, tau) = z_120(bps) * sqrt(120/tau).
-#
-# Known honest limitation (checked against the motivating real trade): this
-# does NOT explain the 47.2%-actual vs 12.4%-assumed STRONG anecdote — that
-# decision fired exactly AT tau=120s where this model reproduces the flat
-# number by construction. Its value is for genuinely different-tau decisions
-# (T+2-early, the late trigger), not a universal fix for market-price noise.
 CALIBRATION_TAU_SECONDS = 120.0
 # (bps, z) knots at tau=120s, from TIERS: z = norm.ppf(backtest_acc).
 # Hardcoded rather than importing scipy in the hot loop — values are pure
@@ -1882,7 +1800,6 @@ def assumed_payout_for_time(abs_bps, seconds_remaining, fallback_label=None):
     if p_win >= 0.9999:
         p_win = 0.9999
     if p_win <= 0.5:
-        # never assume worse than even-money for a move in our favor
         p_win = 0.5
     return (1.0 - p_win) / p_win
 
@@ -1892,9 +1809,8 @@ def assumed_payout_for_time_legacy(abs_bps, seconds_remaining, fallback_label=No
     the backtest z-curve). Kept ONLY for the VALUE trigger: its 0.30 payout
     and the refit moves payout estimates enough to materially change which
     retraces fire (the new curve needs a deeper retrace before showing
-    >=30%). Do not silently re-point the trigger at the new curve — re-run
-    the VALUE tick replay against it first, then retune VALUE_PAYOUT_TARGET
-    and retire this function."""
+    >=30%). Moving the trigger to the new curve needs a new VALUE tick replay
+    and a retuned VALUE_PAYOUT_TARGET."""
     import math
     if (abs_bps is None or seconds_remaining is None or seconds_remaining <= 0
             or abs_bps <= 0):
@@ -1953,10 +1869,6 @@ def stake_fraction(label, adx_value, abs_bps, when_utc=None, seconds_remaining=N
     exactly what was validated."""
     if abs_bps is None or not should_stake(label, adx_value, abs_bps, when_utc):
         return 0.0
-    # WEAK-EDGE: flat, small, no Kelly and no ADX-confirm bump — see
-    # WEAK_EDGE_STAKE_PCT's comment (Kelly's per-tier breakeven proxy is
-    # wrong for a filtered slice of a band the market prices as a blend, and
-    # the ADX-confirm bands were never validated on this carve-out).
     if label == WEAK_EDGE_LABEL:
         return WEAK_EDGE_STAKE_PCT
     f_kelly = kelly_fraction_for(label)
@@ -2121,28 +2033,7 @@ def compute_retroactive_gated_stats(hours=None, return_map=False):
             and not (ny_tight and decision_bps is not None and abs(decision_bps) < NY_OPEN_MIN_STAKE_BPS)
             and not t3_sign_flip
             and not atr_thin
-            # T+2(early)-STRONG disable mirror (2026-07-06) — see
-            # T2_EARLY_STRONG_DISABLED's comment/make_stake_decision. Must key
-            # off decision_trigger == "T+2 (early)" specifically, NOT the
-            # decided_early boolean — decided_early is True for BOTH the
-            # T+2-exact path AND the "T+2-T+3 dwell" path (both pass
-            # early=True to make_stake_decision), but only the exact-T+2
-            # trigger is the one shown as underperforming (87.9% vs the
-            # dwell path's 93.2%); using decided_early alone would wrongly
-            # also retro-exclude the dwell path. Without this mirror the
-            # retro walk (and therefore retroStakeMap/the "Staked only"
-            # filter/scoreboard counts) kept showing T+2-exact STRONG rows as
-            # staked even after the live gate stopped staking them going
-            # forward — "retro twins must mirror live filters exactly" (see
-            # project memory on the Recent-card Est. P&L bug, same lesson).
             and not (tier == "STRONG" and decision_trigger == "T+2 (early)" and T2_EARLY_STRONG_DISABLED)
-            # retro_t2_defer (backfilled 2026-07-04 by tick replay): TRUE
-            # means this row really fired on the T+2-exact early path
-            # before the backward filter shipped, today's filter would
-            # have deferred it, AND it no longer tier-qualified at T+3 —
-            # i.e. under today's logic it would never have been staked.
-            # Rows since the filter shipped are NULL (live path already
-            # enforces the filter, nothing to recompute).
             and not retro_t2_defer
         )
         gate_on = True
@@ -2162,26 +2053,10 @@ def compute_retroactive_gated_stats(hours=None, return_map=False):
                     gate_state[tier] = False
                 elif not was_enabled and rolling_acc >= required_edge_acc(backtest_acc):
                     gate_state[tier] = True
-                # Mirrors kelly_fraction_for()'s own zero-condition: even
-                # while the auto-gate stays "on" (its looser -10pp disable
-                # margin), Kelly sizing separately requires clearing the
-                # tighter required_edge_acc bar before producing ANY
-                # nonzero stake. Without this the simulation over-counted
-                # windows real should_stake()/Kelly would have zeroed out
-                # (found 2026-07-03: a window with real stake_ok=False,
-                # Kelly-zeroed, was incorrectly retro-flagged as staked —
-                # the auto-gate and Kelly zero-point are two different
-                # thresholds and both must be checked).
-                # WEAK-EDGE is flat-sized (Kelly-exempt, see stake_fraction)
-                # so the Kelly zero-point doesn't apply to it — only the
-                # auto-gate hysteresis above does.
                 if rolling_acc < required_edge_acc(backtest_acc) and tier != WEAK_EDGE_LABEL:
                     kelly_ok = False
             gate_on = gate_state[tier]
         retro_stake_ok = non_gate_ok and gate_on and kelly_ok
-        # Everything below this line is OUTPUT (stake_map/pct_map/counts) —
-        # gated on cutoff_ts so the extra warm-up buffer rows fetched above
-        # only feed gate_state/tier_history, never the reported stats.
         in_display_window = cutoff_ts is None or anchor >= cutoff_ts
         if in_display_window:
             stake_map[anchor.isoformat()] = retro_stake_ok
@@ -2192,12 +2067,6 @@ def compute_retroactive_gated_stats(hours=None, return_map=False):
             if tier == WEAK_EDGE_LABEL:
                 pct = WEAK_EDGE_STAKE_PCT
             else:
-                # Computed unconditionally (2026-07-05 fix — the Kelly branch
-                # below never set this, causing an UnboundLocalError the
-                # first time a row's rolling sample actually cleared
-                # AUTO_GATE_MIN_N within the extended-buffer walk) since the
-                # payout-cap mirror further down needs it regardless of
-                # which sizing path (Kelly vs ladder) was taken.
                 eff_bps = abs(decision_bps) if decision_bps is not None else None
                 tier_floor = TIER_MIN_FLOOR.get(tier)
                 if tier_floor is not None and (eff_bps is None or eff_bps < tier_floor):
@@ -2226,11 +2095,6 @@ def compute_retroactive_gated_stats(hours=None, return_map=False):
                         pct = pct * 0.7
                     elif pct in STAKE_PCT_LADDER:
                         pct = STAKE_PCT_LADDER[max(STAKE_PCT_LADDER.index(pct) - 1, 0)]
-                # Payout cap mirror (2026-07-05) — see stake_fraction()'s
-                # docstring for the validated fix; must mirror it here too so
-                # the dashboard's retro-staked pct doesn't drift from what
-                # the live gate would actually size (project memory: "retro
-                # twins must mirror live filters exactly").
                 if pct > 0 and eff_bps is not None and decided_at is not None:
                     expiry_ts = expired_at or (anchor + timedelta(minutes=5))
                     secs_left = (expiry_ts - decided_at).total_seconds()
@@ -2882,10 +2746,6 @@ def fire_late_leg(w, w_anchor, now, price, price_T, late_bps, current_adx, expir
     elif not stake_ok:
         reason = "NY-open window (<10bps, 09:30-12:00 NY weekdays)"
     elif LATE_PAPER_MODE:
-        # Records the leg for the proving sample but never stakes it. The
-        # "would have staked" wording is load-bearing: the re-enable review
-        # counts exactly these rows (gate-blocked fires are a different
-        # population and stay excluded from the proving bar).
         stake_ok = False
         reason = "paper mode — trigger unproven (would have staked)"
     stake_pct = LATE_STAKE_PCT if stake_ok else 0.0
@@ -3284,10 +3144,6 @@ def main():
     last_hourly_refresh = 0
     hourly_range_24h = []
 
-    # All-time staked/correct/accuracy, sourced from Postgres so it survives
-    # process restarts (the in-memory `windows` dict above does not — see
-    # feedback from 2026-07-01 about the scoreboard resetting to a
-    # handful of datapoints after every restart despite 2 days of collection).
     CUMULATIVE_REFRESH_SECONDS = 30
     last_cumulative_refresh = 0
     cumulative_stats, retro_stake_map_all, retro_stake_pct_map_all = get_cumulative_stats()
@@ -3316,8 +3172,6 @@ def main():
             now = datetime.now(timezone.utc)
             price = get_price()
             anchor = floor_to_5min(now)
-            # Last tick BEFORE this one, kept for the boundary interpolation
-            # below (must be read before the append).
             prev_tick = ticks[-1] if ticks else None
             ticks.append({"t": now.isoformat(), "p": price})
             tick_db_buffer.append((now, price))
@@ -3402,14 +3256,6 @@ def main():
                 last_auto_gate_refresh = time.time()
 
             if anchor not in windows:
-                # If we're seeing this window for the first time more than one
-                # poll interval after it actually opened (e.g. the script was
-                # just restarted mid-window), we do NOT have its real price_T —
-                # "now"'s price is not what the window opened at. Fabricating
-                # price_T from the current price would let it instantly
-                # fast-forward through T+2/T+3 with a fake zero-move "DECIDED"
-                # state. Mark it INCOMPLETE instead: tracked for chart
-                # continuity only, never staked/alerted/decided.
                 age_seconds = (now - anchor).total_seconds()
                 is_incomplete = age_seconds > POLL_SECONDS * 2
                 # Restart-rescue (added 2026-07-03): a window that would be
@@ -3451,8 +3297,6 @@ def main():
                         pass
                 windows[anchor] = {
                     "price_T": price_T_est, "status": "INCOMPLETE" if is_incomplete else "OPEN",
-                    # Informational only, see t0_lean_side() docstring — never
-                    # read by should_stake()/tier_for()/make_stake_decision().
                     "t0_lean_side": None if is_incomplete else t0_lean_side(closed_candles_1m),
                     "price_T2": None, "bps_T2": None,
                     "price_T3": None, "bps_T3": None,
@@ -3503,11 +3347,6 @@ def main():
                     "fade_adx": None, "fade_adx_unfavourable": None,
                     "fade_no_stake_reason": None, "fade_correct": None,
                     "fade_est_return_usdt": None,
-                    # Early-exit warning (2026-07-05): fires once per window,
-                    # after the primary stake, if price reverses hard enough
-                    # against the staked side to suggest the prediction is
-                    # going wrong — see the check right after live_bps_now is
-                    # computed in the main loop.
                     "early_exit_alerted": False, "early_exit_bps": None,
                     "early_exit_ts": None,
                 }
@@ -3524,11 +3363,6 @@ def main():
                     print(f"[{now.isoformat()}] New 5-min window anchor={anchor.strftime('%H:%M:%S')} "
                           f"price_T={price_T_est:.2f}{interp_note}", flush=True)
 
-            # Check EVERY active window's checkpoints against the current price —
-            # not just the window matching "now"'s anchor. A window started 3-5
-            # minutes ago needs its T+3/T+5 checkpoints updated on THIS tick too,
-            # otherwise it sits frozen at whatever status it had when it was the
-            # "current" window and never reaches T+5.
             for w_anchor, w in windows.items():
                 if w["status"] == "INCOMPLETE":
                     continue
@@ -3551,12 +3385,6 @@ def main():
                     w["live_bps_now"] = w["live_seconds_remaining"] = None
                     w["live_side_now"] = w["live_payout_now"] = None
 
-                # Fast-move early warning — see required_fast_move_delta()'s
-                # comment. Independent of tier/stake/side logic; fires only
-                # once the required delta for THIS much time-left is crossed
-                # (never, if >=150s still remain — see FAST_MOVE_DELTA_BANDS),
-                # at most once per direction per window — pure lead-time
-                # ping, not a stake recommendation.
                 if FAST_MOVE_ALERT_ENABLED and w["status"] != "EXPIRED" and now < expiry_time and price_T:
                     secs_left = (expiry_time - now).total_seconds()
                     required_delta = required_fast_move_delta(secs_left)
@@ -3584,16 +3412,6 @@ def main():
                             f"to expiry. Get the bet in now before entry/odds degrade further."
                         )
 
-                # Fast-move early-exit warning (added 2026-07-06, the owner: "if
-                # the price is going the wrong way give a early exit alert" —
-                # direct follow-up to the fast-move ping above). The fast-move
-                # ping has no tier/side attached, so the tier-based early-exit
-                # warning below (keyed off stake_ok+side) never fires for a
-                # manual bet placed off a fast-move ping alone — this covers
-                # that gap. Same reversal bar as the tier-based version
-                # (EARLY_EXIT_MIN_REVERSAL_BPS), just keyed off which
-                # direction the fast-move alert fired instead. Fires at most
-                # once per direction per window.
                 for fm_dir, fm_fired_flag, fm_exit_flag in (
                     ("HIGHER", "fast_move_alerted_higher", "fast_move_early_exit_alerted_higher"),
                     ("LOWER", "fast_move_alerted_lower", "fast_move_early_exit_alerted_lower"),
@@ -3622,11 +3440,6 @@ def main():
                                 f"Consider exiting that position now."
                             )
 
-                # Early-exit warning — see EARLY_EXIT_MIN_REVERSAL_BPS comment.
-                # Only meaningful once a real stake exists (stake_ok+side),
-                # only between the decision and expiry (before that there's no
-                # position yet; after, it's already settled), and fires at
-                # most once per window.
                 if (w.get("stake_ok") and w.get("side") and not w.get("early_exit_alerted")
                         and now >= decision_time and w.get("live_bps_now") is not None):
                     live_bps_now = w["live_bps_now"]
@@ -3733,12 +3546,6 @@ def main():
                         and not w.get("value_leg_fired") and now < late_trigger_start):
                     check_value_trigger(w, w_anchor, now, price, price_T, expiry_time)
 
-                # SWING_FADE (2026-07-26): fourth signal — buy the LOSING side
-                # cheap and hold to expiry. Unlike VALUE it does NOT require
-                # the primary to have staked, and unlike LATE it runs the whole
-                # post-T+3 stretch rather than a near-expiry slice (the broad
-                # elapsed band is the stronger cell — see FADE_* constants).
-                # One-shot per window via fade_leg_fired.
                 if (FADE_TRIGGER_ENABLED and not w.get("fade_leg_fired")
                         and (now - w_anchor).total_seconds() >= FADE_ELAPSED_MIN_SEC
                         and now < expiry_time):

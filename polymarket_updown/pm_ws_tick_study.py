@@ -104,7 +104,6 @@ class TickStudy:
                         self.pending_labels.pop(str(anchor),None)
                         self.emit(dict(kind='venue_label',received_at=label['acquired_at'],**label))
                 except Exception as exc:self.label_errors+=1;self.last_error='venue label: '+str(exc)[:120]
-                # Unresolved/temporarily unavailable markets must not starve newer labels.
                 key=str(anchor)
                 if key in self.pending_labels:
                     value=self.pending_labels.pop(key);self.pending_labels[key]=value

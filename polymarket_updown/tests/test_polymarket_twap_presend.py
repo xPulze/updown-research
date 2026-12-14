@@ -34,7 +34,7 @@ def test_live_twap_rest_floor(monkeypatch, side, fresh, allowed):
     (.60, .50, False),  # exact ten-cent boundary, still above the floor
     (.60, .49, False),
     (.60, .501, True),
-    (.62, .74, True),  # observed Oct 5: rising quote does not trigger this gate
+    (.62, .74, True),
     (.49, .43, True),  # observed Oct 5: six-cent drop
     (.58, .50, True),  # observed Oct 5: eight-cent drop
 ])

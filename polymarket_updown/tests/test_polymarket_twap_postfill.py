@@ -67,7 +67,6 @@ def test_failed_sell_not_closed(monkeypatch,result,status):
     assert leg['realized_pnl_usd'] is None
     assert leg['twap_fill_cut'] is True
     assert b._reconcile_stake.await_count==0
-    # Uncertain submission is never automatically resubmitted.
     if result=='review':
         asyncio.run(b._twap_cut(w,leg))
         assert b.executor.sell_twap_cut.await_count==1

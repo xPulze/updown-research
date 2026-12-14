@@ -63,7 +63,6 @@ def arm_policy(base, arm, weekend):
     elif arm.get('min_gap_weekday') is not None:
         policy.update(min_gap_bps=float(arm['min_gap_weekday']))
     if arm.get('max_ask') is not None:
-        # May exceed the live cap (to replay the previous .85 rule) but never .85.
         policy.update(shadow_max_ask=min(float(arm['max_ask']), HARD_CEILING))
     return policy
 

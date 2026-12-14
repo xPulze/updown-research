@@ -52,15 +52,6 @@ from datetime import datetime, timezone
 warnings.filterwarnings("ignore")
 
 import pandas as pd
-# pandas_ta registers the DataFrame `.ta` accessor that adx_now() uses. Imported
-# EXPLICITLY here as of 2026-07-30 because it previously arrived only as a SIDE
-# EFFECT: the accessor appeared when `from DBops import get_exchange_api_credentials`
-# ran (DBops line 2 does `import pandas_ta as ta`), which happens during LIVE
-# credential setup. So `.ta` existed in live mode and NOT in a plain import of this
-# module — and in any run that never touched credentials, `df.ta` raised
-# AttributeError, adx_now() swallowed it and returned None, and every ADX gate
-# silently went NULL. Uses whatever pandas_ta is installed in THIS venv (.venv-pm);
-# the main trading bot's copy is deliberately left alone.
 import pandas_ta  # noqa: F401  (registers pd.DataFrame.ta)
 import requests
 import sqlalchemy
@@ -80,25 +71,6 @@ from pm_fast_band_regime import (classify as fast_band_classify,
                                  public_dict as fast_band_public_dict,
                                  transition as fast_band_transition)
 
-# --- Order-placement egress proxy (Mumbai relay, Dubai failover) -------------
-# PM GEO-RESTRICTS order placement from this AWS region, so `POST /order` must
-# egress through an allowed-region relay (tinyproxy on the Mumbai EIP). But ALL
-# reads — the PM market WS book feed, PM REST snapshots, and Chainlink — must go
-# DIRECT from this box: routing them through the relay broke the WS handshake
-# (tinyproxy can't tunnel WSS) and blanked the live ask/queue. So we do NOT set
-# HTTPS_PROXY process-global; instead we bake the proxy into ONLY the secure
-# (order-placement) client by scoping the env to its construction. The SDK builds
-# every httpx transport eagerly in AsyncSecureClient.create() and reuses them for
-# the client's lifetime, so this env scope captures order placement while the
-# public/data client (built outside the scope) stays direct.
-#
-# FAILOVER (2026-08-06): a second relay (Dubai) can be set as
-# POLYMARKET_ORDER_PROXY_FALLBACK. If unset, behavior is unchanged from before.
-# If set: LiveExecutor.create() health-checks the primary before first use, and
-# LiveExecutor rebuilds its secure client through the fallback (once per process)
-# if an order call fails with a connection-shaped error (the relay box itself is
-# unreachable) — NOT on a legitimate PM API rejection, which still surfaces
-# normally. See LiveExecutor._failover().
 ORDER_PROXY = os.getenv("POLYMARKET_ORDER_PROXY", "").strip()
 ORDER_PROXY_FALLBACK = os.getenv("POLYMARKET_ORDER_PROXY_FALLBACK", "").strip()
 
@@ -168,10 +140,6 @@ def _is_proxy_failure(exc):
 
 ENGINE = sqlalchemy.create_engine(DB_URL, echo=False, pool_pre_ping=True)
 
-# --- ASSET (2026-07-11) — defined first so config is scoped per-asset. Defaults
-# to BTC so the existing BTC instance/dashboard/config rows are byte-for-byte
-# unchanged; a sibling ETH instance sets POLYMARKET_ASSET=ETH and gets a fully
-# isolated config namespace (its own live_mode/capital_usd, never inheriting BTC's).
 ASSET = os.getenv("POLYMARKET_ASSET", "BTC").strip().upper()
 # OPPFADE is retired on ETH.  Its per-book live toggle only controls order
 # placement; without this strategy gate a disarmed book still emits modelled
@@ -296,10 +264,6 @@ def _book_live(book, default):
     return str(v).strip().lower() in ("1", "true", "yes", "on")
 
 
-# ETH-only fast band regime controller. ``on`` is an execution veto layered
-# below the operator switch; it never arms a manually disabled book. Unlike the
-# retired ten-stake controller, it updates from the preceding market hour every
-# five minutes and can recover in three favourable observations (~15 minutes).
 ETH_BAND_REGIME_MODE = os.getenv(
     "POLYMARKET_ETH_BAND_REGIME", "on" if ASSET == "ETH" else "off"
 ).strip().lower()
@@ -488,9 +452,6 @@ def dow_stake_ok(window_start_utc=None):
     if not isinstance(when, datetime):
         return False, f"window_start_utc unusable ({when!r})"
     try:
-        # A naive timestamp is UTC by the field's own name — do NOT let astimezone()
-        # read it as box-local. It happens to agree while this box runs UTC, which
-        # is exactly the kind of silent dependency that breaks on a host move.
         if when.tzinfo is None:
             when = when.replace(tzinfo=timezone.utc)
         dow = when.astimezone(timezone.utc).weekday()
@@ -915,32 +876,12 @@ STATE_EXPORT_MIN_S = float(os.getenv("POLYMARKET_STATE_EXPORT_MIN_S", "3"))
 STATE_EXPORT_DB_TTL_S = float(os.getenv("POLYMARKET_STATE_EXPORT_DB_TTL_S", "5"))
 STATE_EXPORT_QUIET_S = (241, 263)     # entry window: no dashboard export (30s stale limit)
 DECISION_OFFSET_S = int(os.getenv("POLYMARKET_DECISION_OFFSET_S", "180"))  # T+3
-# T+1 -> T+3 SHADOW PROBE (calibration, pure logging): the live gate only ever
-# evaluates the book at T+3 (180s), by which point the favorite has run to 0.9+
-# and is priced out of the R:R cap. This samples every tick from T2_PROBE_OFFSET_S
-# up to (not incl.) DECISION_OFFSET_S and records each distinct would-enter state,
-# so we can measure WHEN in the window an entry is actually cheap enough BEFORE
-# wiring an early-entry decision. Start lowered 120->60 (2026-07-12) to capture the
-# ask at the T+1 marks (60/90/100s) — that's the missing EV measurement: direction
-# @35bps+ is ~100% by 60-120s, but we didn't yet know what ask you'd pay that early.
-# Writes to a SEPARATE table — never stakes, never touches the trades pipeline or
-# the leg-index convention.
-# Lowered 60->0 (2026-07-13) to capture the OPEN book from T+0: the flip edge
-# (bet-reversal-of-prior-decisive-window) must be taken at the open ~0.505, and we
-# were blind to how fast the book skews in the first 60s. Also now logs BOTH sides
-# (bid_up/bid_down + ask_up/ask_down) so the sell/exit price is recorded, not just buy.
 T2_PROBE = os.getenv("POLYMARKET_T2_PROBE", "1") not in ("0", "false", "False", "")
 T2_PROBE_OFFSET_S = int(os.getenv("POLYMARKET_T2_PROBE_OFFSET_S", "0"))  # T+0 (was 60/120)
-# Write the probe ROWS to polymarket_updown_t2probe? The tick LOOP is independent of
-# this and must keep running whatever it is set to — it carries live swingfade
-# first-touch state, not just calibration. See the switch inside _t2_probe() for why
-# POLYMARKET_T2_PROBE=0 is the wrong lever and this one is the right one.
 T2_PROBE_PERSIST = os.getenv("POLYMARKET_T2_PROBE_PERSIST", "1") not in (
     "0", "false", "False", "")
 MIN_SHARES = 5.0        # (legacy) nominal share floor — no longer inflates sizing
 MIN_ORDER_USD = float(os.getenv("POLYMARKET_MIN_ORDER_USD", "1.0"))
-# One flat ticket across every visible BTC/ETH book. This is a hard ceiling:
-# capital growth may never increase a qualifying order above one dollar.
 UNIFORM_STAKE_USD = float(os.getenv("POLYMARKET_UNIFORM_STAKE_USD", "1.0"))
 TICK = 0.01             # orderPriceMinTickSize
 
@@ -995,10 +936,6 @@ if ASSET != "BTC" and not _ALLOW_NONBTC_LIVE:
 T3_STAKE_FRAC = float(os.getenv("POLYMARKET_T3_STAKE_FRAC", "0.25"))    # compounded
 FADE_STAKE_FRAC = float(os.getenv("POLYMARKET_FADE_STAKE_FRAC", "0.125"))  # compounded
 FADE_CAPITAL_SHARE = float(os.getenv("POLYMARKET_FADE_CAPITAL_SHARE", "0.0"))
-# T+3 share — now EXPLICIT and RETIRED to 0.00 (). It used to be the
-# remainder (1 - FADE - FLIP), which meant zeroing the other books would have silently
-# handed t3 the ENTIRE bankroll — the exact opposite of the instruction. Shares are now
-# independent and must be read as absolute fractions: oppfade 1.00, everything else 0.
 T3_CAPITAL_SHARE = float(os.getenv("POLYMARKET_T3_CAPITAL_SHARE", "0.0"))
 FLIP_CAPITAL_SHARE = float(os.getenv("POLYMARKET_FLIP_CAPITAL_SHARE", "0.0"))
 FLIP_STAKE_FRAC = float(os.getenv("POLYMARKET_FLIP_STAKE_FRAC", "0.25"))
@@ -1042,11 +979,6 @@ SWINGFADE_ELAPSED_MAX = int(os.getenv(
     "POLYMARKET_SWINGFADE_ELAPSED_MAX", "206" if ASSET == "BTC" else "205"))
 SWINGFADE_MIN_PRE_ASK = float(os.getenv(
     "POLYMARKET_SWINGFADE_MIN_PRE_ASK", "0.08" if ASSET == "BTC" else "0"))
-# BTC's symmetric 8bps excursion cap was selected on the BTC basis sheet.  It
-# does not transfer to ETH: the settled ETH sweep through 2026-08-25 has no
-# breakpoint at 8bps (10-15bps score better and every cap is red in H1).  Zero
-# means the symmetric cap is disabled.  This is deliberately asset-specific;
-# the independently selected excursion fields in ETH SWINGBAND_SPECS remain on.
 SWINGFADE_EXC_MAX = float(os.getenv(
     "POLYMARKET_SWINGFADE_EXC_MAX", "8.0" if ASSET == "BTC" else "0.0"))
 SWINGFADE_FIRST_TOUCH_CEIL = float(
@@ -1162,7 +1094,6 @@ def swingband_shadow_match(*, elapsed_s, ask, adx_slope, crossings,
 SWINGFADE_MIN_STAKE = min(float(os.getenv(
     "POLYMARKET_SWINGFADE_MIN_STAKE", str(UNIFORM_STAKE_USD))),
     UNIFORM_STAKE_USD)
-# Seed capital the book must CROSS before compounding switches on.
 BANKROLL_SEED_USD = float(os.getenv("POLYMARKET_BANKROLL_SEED_USD", "200"))
 
 
@@ -1176,8 +1107,6 @@ def swingfade_stake_for(cap):
     return min(UNIFORM_STAKE_USD, max(SWINGFADE_MIN_STAKE,
                min(round(cap * SWINGFADE_USABLE_FRAC * SWINGFADE_STAKE_FRAC, 2),
                    SWINGFADE_STAKE_CEIL)))
-# Compatibility field for the dashboard/API. This is deliberately not configurable:
-# a stale POLYMARKET_SWINGFADE_REFILL=1 must never reopen the second-order path.
 SWINGFADE_REFILL = False
 SWINGFADE_FILL_DELTA_MAX = float(
     os.getenv("POLYMARKET_SWINGFADE_FILL_DELTA_MAX", "1000"))
@@ -1273,23 +1202,11 @@ def swingfade_ok(*, elapsed_s, ask, up_exc_bps, dn_exc_bps, adx_slope, crossings
         if adverse > _amax:
             return False, (f"adverse excursion {adverse:.1f} > {_amax}bps "
                            f"(buy {'Down' if flip_side == 'Up' else 'Up'})")
-    # FIRST-TOUCH — the condition the 07-23 basis measured and the live gate never
-    # had. Fires only if the cheap side stayed ABOVE the ceiling for the whole
-    # pre-band stretch, and only if we actually WATCHED that stretch: an unobserved
-    # window is not evidence of absence, it is the coverage hole that invalidated
-    # 66% of the original cohort. Fail closed on both counts.
     _ceil = _swingfade_first_touch_ceil() if first_touch_ceil is None else first_touch_ceil
     if _ceil and _ceil > 0:
-        # `min_pre_ask` is the live form (the latch stores the raw minimum so the hot
-        # path never reads config); `cheap_touch_before` is the pre-resolved boolean
-        # a backtest may already hold. Either satisfies the requirement.
         if cheap_touch_before is None and min_pre_ask is not None:
             cheap_touch_before = min_pre_ask <= _ceil
         if pre_ticks is None or cheap_touch_before is None:
-            # A caller that does not supply the state is not asserting anything about
-            # it. Refuse rather than assume — an older scorer/backtest silently
-            # getting a free pass here is precisely the research->prod drift that
-            # caused this condition to be missing for six days.
             return False, ("first-touch state not supplied (pass pre_ticks + "
                            "cheap_touch_before, or first_touch_ceil=0 to disable)")
         if _bad(pre_ticks) or pre_ticks < SWINGFADE_FIRST_TOUCH_MIN_TICKS:
@@ -1496,8 +1413,6 @@ def stamp_oppfade_provenance(leg, *, seq, elapsed_s, ask_opp, adx_slope, retrace
     return leg
 
 
-# SQL form of the SAME gate for the dashboard scorer — one source of truth. Bind
-# with OPPFADE_ADX_SQL_PARAMS; the caller's query must expose adx_slope/retrace_frac.
 OPPFADE_ADX_SQL = (
     "adx_slope IS NOT NULL AND adx_slope < :adxmax AND adx_slope > :adxmin "
     "AND (:adxflat <= 0 OR abs(adx_slope) > :adxflat) "
@@ -1611,7 +1526,7 @@ FADE_MAKER = os.getenv("POLYMARKET_FADE_MAKER", "0").strip().lower() in (
 HIGH_FADE = os.getenv("POLYMARKET_HIGH_FADE", "0").strip().lower() in (
     "1", "true", "yes", "on")
 HFADE_STAKE_FRAC = float(os.getenv("POLYMARKET_HFADE_STAKE_FRAC", "0.05"))   # flat, small
-HFADE_MAX_OPP_ASK = float(os.getenv("POLYMARKET_HFADE_MAX_OPP_ASK", "0.20"))  # opposite must be cheap
+HFADE_MAX_OPP_ASK = float(os.getenv("POLYMARKET_HFADE_MAX_OPP_ASK", "0.20"))
 HFADE_MIN_OPP_ASK = float(os.getenv("POLYMARKET_HFADE_MIN_OPP_ASK", "0.12"))
 FADE_MAX_PER_DAY = int(os.getenv("POLYMARKET_FADE_MAX_PER_DAY", "2"))
 # FADE ADX FLOOR (2026-07-13 loser analysis): fades only pay when there's a
@@ -1629,13 +1544,6 @@ FADE_SALVAGE_GRACE_S = float(os.getenv("POLYMARKET_FADE_SALVAGE_GRACE_S", "15"))
 # book trades). Kept as a constant, not deleted, because the dashboard state json and
 # the startup banner report which feed is in force.
 DECISION_FEED = "polymarket_rtds_chainlink"
-# NEAR-CLOSE fast-exit safety (— "get out when a trade is going wrong"):
-# poll every FAST_POLL_S in the final NEAR_CLOSE_FAST_S so we react instantly, and
-# in the last LATE_BAIL_S, if the CHAINLINK move shows the settle going AGAINST our
-# side while we still hold, BAIL = cross (taker) to dump at market rather than settle
-# to 0. LATE_BAIL_MIN_BPS = how decisively adverse it must be. This trigger was
-# Binance-driven until 2026-07-30; on Chainlink it loses the ~3s head start but gains
-# correctness — it is now reading the feed that actually decides the payout.
 NEAR_CLOSE_FAST_S = int(os.getenv("POLYMARKET_NEAR_CLOSE_FAST_S", "60"))
 FAST_POLL_S = float(os.getenv("POLYMARKET_FAST_POLL_S", "1"))
 LATE_BAIL_S = int(os.getenv("POLYMARKET_LATE_BAIL_S", "15"))
@@ -1655,11 +1563,6 @@ BAIL_MAX_BID = float(os.getenv("POLYMARKET_BAIL_MAX_BID", "0.60"))
 # Binance=Up, recording the wrong outcome.) The Binance fallback was REMOVED
 # 2026-07-30; this grace now only controls when a 404 starts counting as an error.
 SETTLE_GRACE_S = float(os.getenv("POLYMARKET_SETTLE_GRACE_S", "20"))
-# Deferred-settlement recovery sweep (_settle_deferred): how far past expiry a still-
-# OPEN staked row must be before the DB sweep claims it. Must be comfortably clear of
-# SETTLE_GRACE_S + the normal REST-retry path so the sweep never races the in-memory
-# settle() for a window that is merely a few seconds late — it exists for rows
-# stranded by a restart, a >6h prune, or a bug, not for ordinary settlement.
 DEFERRED_SETTLE_AFTER_S = float(os.getenv("POLYMARKET_DEFERRED_SETTLE_AFTER_S", "600"))
 # How often the sweep runs. Cheap (one indexed query, usually zero rows).
 DEFERRED_SETTLE_EVERY_S = float(os.getenv("POLYMARKET_DEFERRED_SETTLE_EVERY_S", "300"))
@@ -1786,13 +1689,6 @@ MAKER_POLL_S = float(os.getenv("POLYMARKET_MAKER_POLL_S", "2"))         # fill p
 WS_BOOK = os.getenv("POLYMARKET_WS_BOOK", "1") not in ("0", "false", "False", "")
 BOOK_STALE_S = float(os.getenv("POLYMARKET_BOOK_STALE_S", "10"))        # feed->REST cutover
 
-# --- DRY-RUN maker fill-realism logger (queue-depth + trade-tape) ---
-# Dry-run currently assumes maker orders fill at the touch instantly. That is
-# optimistic: a resting order only fills after the VOLUME queued ahead of it
-# clears. This shadow logger replays the reprice ladder read-only against the
-# live WS book, using level size (queue ahead) + the trade tape (volume traded
-# through our price) to estimate what would ACTUALLY fill -- additive telemetry,
-# does NOT change recorded PnL. Calibrates the maker economics before go-live.
 MAKER_FILL_LOG = os.getenv(
     "POLYMARKET_MAKER_FILL_LOG",
     "./reports/polymarket_maker_fills.jsonl")
@@ -1877,19 +1773,11 @@ VOL_WINDOW_S = float(os.getenv("POLYMARKET_VOL_WINDOW_S", "60"))   # trade-rate 
 MAX_ENTRIES_PER_WINDOW = int(os.getenv("POLYMARKET_MAX_ENTRIES_PER_WINDOW", "3"))
 LATE_ENTRY_CUTOFF_S = int(os.getenv("POLYMARKET_LATE_ENTRY_CUTOFF_S", "270"))  # no new entry in last 30s
 REENTRY_COOLDOWN_S = int(os.getenv("POLYMARKET_REENTRY_COOLDOWN_S", "15"))     # min gap between legs
-# When the T+3 decision does NOT stake, keep re-deciding Up/Down through the rest
-# of the window and LOG a row each time the direction/tier CHANGES (deduped) — so
-# the revised call is visible in the table. Pure logging: never stakes, never
-# alters behaviour (the existing re-entry loop still stakes if a revision qualifies).
 LOG_T3_REVISIONS = os.getenv("POLYMARKET_LOG_T3_REVISIONS", "1").strip().lower() in (
     "1", "true", "yes", "on")
 RE_FLIP_SHADOW = os.getenv("POLYMARKET_RE_FLIP_SHADOW", "1").strip().lower() in (
     "1", "true", "yes", "on")
 
-# ---------------------------------------------------------------------------
-# Proven edge tables — copied verbatim from binance_5min_stake_alert_monitor.py
-# (do NOT import that module; importing boots a second live monitor).
-# ---------------------------------------------------------------------------
 TIERS = [
     (30.0, "EXTREME", 0.968),
     (20.0, "VERY STRONG", 0.952),
@@ -1919,14 +1807,6 @@ ADX_SHORT_PERIOD = int(os.getenv("POLYMARKET_ADX_SHORT_PERIOD", "7"))
 NO_STAKE_TIERS = {"WEAK", "MODERATE", "VERY STRONG", "EXTREME"}
 STAKED_TIERS = {lbl for _, lbl, _ in TIERS} - NO_STAKE_TIERS
 
-# First number after the word "ask" — the observed best ask on the side we called.
-# Covers every shape plan_entry/_maybe_log_revision emit (verified against the live
-# table): "ask 0.66 · queue 421sh", "illiquid book (bid 0.30/ask 0.97, spread 0.10)",
-# "ask too high for R:R (0.83 > cap 0.80)", "ask too cheap (0.60 < floor 0.72)",
-# "breakeven/size floor (ask 0.80 vs acc 0.877)", each optionally prefixed
-# "revised T+227s: ". The value must be a standalone decimal: the old [^0-9]* skip
-# stopped at the "3" of "hard T3 cap (0.75 > 0.68)", which failed the 0-1 check and
-# silently dropped every cap-rejected (i.e. cheaper-ask) leg from calibration.
 _ASK_RE = re.compile(r"\bask\b.*?(?<![\w.])([0-9]?\.[0-9]+)")
 
 
@@ -1934,7 +1814,7 @@ def _observed_ask(leg):
     """Best ask we'd have paid on this leg, or None if not recoverable. Staked legs
     carry the real fill; no-stake legs only have it embedded in the reason text
     (nothing stamps it to a column — see _cached_ask_queue). Used for the dash
-    calibration line; do NOT use for P&L (the fill can differ from the quote)."""
+    calibration line, not for P&L (the fill can differ from the quote)."""
     ep = leg.get("entry_price")
     if ep is not None:
         try:
@@ -2078,12 +1958,6 @@ T3_BOOK_MIN_ABS_BPS = float(os.getenv(
 T3_BOOK_PRIMARY_ONLY = os.getenv(
     "POLYMARKET_T3_BOOK_PRIMARY_ONLY", "1" if ASSET == "ETH" else "0"
 ).strip().lower() not in ("0", "false", "no", "off", "")
-# BTC revisions below 0.20 are dumped longshots.  The old justification for
-# leaving the upper end open was a nine-trade 0.20-0.40 cohort; the forward
-# period subsequently showed that price, not the primary/revision label, is the
-# stable risk boundary.  T3_BTC_ASK_CEIL below now applies the same maximum
-# purchase price to both paths.  ETH keeps primary-only above and never reaches
-# the BTC-only ceiling.
 T3_REVISION_ASK_MIN = float(os.getenv(
     "POLYMARKET_T3_REVISION_ASK_MIN", "0.20"))
 T3_INITIAL_ASK_CEIL = float(os.getenv(
@@ -2094,11 +1968,6 @@ T3_ASK_FLOOR = float(os.getenv("POLYMARKET_T3_ASK_FLOOR", "0.50"))
 T3_ASK_CEIL = float(os.getenv(
     "POLYMARKET_T3_ASK_CEIL",
     str(T3_INITIAL_ASK_CEIL if T3_INITIAL_ASK_CEIL is not None else 0.68))) or None
-# MARKET-CONDITION SWITCH (2026-08-20). Veto on top of existing book gates
-# and live flags — never arms a shadow book. BTC and ETH use different cuts.
-# BTC: T3 vol ceiling REMOVED 2026-08-22 (see below); fade on vol >= 10.
-# ETH: T3 holds through moderate vol (8-12 primary still pays); fade on
-# vol >= 12. Quiet ETH fade is 1-9. Rollback: POLYMARKET_MC_GATE=0.
 MC_GATE_ENABLED = os.getenv("POLYMARKET_MC_GATE", "1").strip().lower() not in (
     "0", "false", "no", "off", "")
 MC_T3_VOL_MAX = float(os.getenv("POLYMARKET_MC_T3_VOL_MAX", "12.0"))
@@ -2236,7 +2105,7 @@ def t3_book_stake_for(bank, wallet_usdc=None):
         stake = T3_BOOK_MIN_STAKE
     stake = min(stake, UNIFORM_STAKE_USD)
     if wallet_usdc is not None and stake > wallet_usdc:
-        stake = wallet_usdc                      # never overspend the wallet
+        stake = wallet_usdc
     return stake
 
 
@@ -2252,12 +2121,6 @@ def t3_breakeven_wr(ask):
     return round((-loss) / (win - loss), 4)
 
 
-# --- T3 adaptive session-noise move floor (2026-09-27) ----------------------
-# pm_t3_adaptive_analyser.py (cron */15) writes, per asset, min |decision_bps| per UTC
-# session (asia/london/ldn_ny/ny/late) for weekday and weekend = 0.8 x that session's
-# robust noise over the last 3 same-type days. Replaces the fixed 4bps first-principles
-# floor ONLY while polymarket_config `t3_adaptive_live`=1 (per-asset key, read live).
-# Flag off / file missing / stale / session absent -> the fixed 4bps, never looser.
 T3_FIXED_MIN_MOVE_BPS = 4.0
 T3_ADAPTIVE_STATE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                  "reports", "pm_t3_adaptive_state.json")
@@ -2611,17 +2474,6 @@ def get_klines_1m(limit=100):
     return df.tail(limit).reset_index(drop=True)
 
 
-# binance_spot_price / open_price_for_anchor / binance_recent_momentum were DELETED
-# 2026-07-30 ("totally delink binance from pm BTC... remove any trace of
-# binance in pm BTC"). Their three jobs are gone or moved:
-#   • spot price + kline open  -> price fallbacks; now Chainlink REST -> chainlink_
-#     prices collector -> defer. A different feed may never stand in for a PM price.
-#   • the ~3s LEAD (price_open_binance / *_binance columns / fade confirm / exit
-#     reversal / late bail / maker timing) -> REMOVED outright, not ported: the lead
-#     is not usable here, and every consumer of it was measurement scaffolding or a
-#     gate keyed to a feed PM does not settle on.
-#   • 6s momentum for velocity_frac -> chainlink_recent_momentum(), on the feed that
-#     actually settles.
 
 
 # ---------------------------------------------------------------------------
@@ -3048,7 +2900,6 @@ def polymarket_window_reference(anchor, asset=None):
                         result[field] = price
         except Exception:
             pass
-    # A transient error must not erase a reference already published by PM.
     if cached:
         for field in result:
             if result[field] is None:
@@ -3075,9 +2926,6 @@ def polymarket_resolved_outcome(slug):
     try:
         r = requests.get(
             "https://gamma-api.polymarket.com/markets/slug/" + str(slug),
-            # This runs in both the settlement path and the periodic backlog
-            # sweep.  A slow Gamma request must not hold the bot for an entire
-            # window (the old 10s timeout was multiplied by up to 12 rows).
             timeout=4,
         )
         r.raise_for_status()
@@ -3415,12 +3263,6 @@ def ensure_table():
             ("fade_confirmed", "BOOLEAN"),         # did the lead confirm the reversal?
             ("adx_short", "DOUBLE PRECISION"),     # short-period ADX (intra-window trend)
             ("intended_stake_usd", "DOUBLE PRECISION"),
-            # RETRY-ON-KILL instrumentation (2026-07-21). The whole point of the
-            # retry is to measure the one number no table has: where the opp ask
-            # actually sits ~1.65s after a FAK kill. Everything prior was inferred
-            # from shadow ticks 4-14s out, which priced the retry into a move it
-            # never sees. retry_of_kill also keeps the wider-limit legs separable
-            # from the validated ask<=0.16 cohort — never blend them.
             ("retry_of_kill", "BOOLEAN"),          # this leg is a post-kill re-fire
             ("retry_ask_at_kill", "DOUBLE PRECISION"),  # best opp ask read at kill
             ("retry_rt_s", "DOUBLE PRECISION"),    # retry order round trip (s)
@@ -3440,12 +3282,6 @@ def ensure_table():
             ("pm_outcome", "TEXT"),
             ("pm_recon_ok", "BOOLEAN"),              # RTDS-derived side agrees with PM
             ("pm_reconciled_at", "TIMESTAMPTZ"),
-            # DECISION PROVENANCE ("capture all the data we need
-            # later to analyse the fails"). Until now a live leg could NOT be joined
-            # to the shadow snapshot it actually decided on — no seq, no elapsed_s —
-            # so when 11 of 30 live legs turned out to be OFF-cohort there was no way
-            # to ask why. These stamp the gate inputs AT DECISION TIME, on the row
-            # itself, so every post-mortem is a SELECT and never a replay.
             ("decision_seq", "INTEGER"),             # shadow seq we decided on
             ("decision_elapsed_s", "INTEGER"),       # seconds into the 300s window
             ("ask_opp", "DOUBLE PRECISION"),         # opp ask AT DECISION (not fill)
@@ -3461,18 +3297,6 @@ def ensure_table():
             ("ask_flip", "DOUBLE PRECISION"),        # flip-side ask AT DECISION
             ("fillable_sh", "DOUBLE PRECISION"),     # flip-side sweepable depth
             ("touch_sh", "DOUBLE PRECISION"),        # flip-side size at the touch
-            # RAW ask ladders, both sides, out to LADDER_OBS_SLIP (2026-07-29).
-            # fillable_*_sh collapse the book to ONE cap (BUY_SLIP = 3c); the t3
-            # bank book's pay-up rule caps at +1c, and nothing in the scalar pair
-            # recovers that. JSON [[px, sh], ...] cheapest-first, so depth at any
-            # cent cap is derivable after the fact. Same shape/units as
-            # re_flip_shadow.opp_ask_ladder, minus its flip-detected-only coverage.
-            # TRAP: both are stamped ONCE, at _stamp_signal time. The oppfade /
-            # swingfade paths re-stamp ask_opp/fillable_opp_sh/touch_opp_sh later
-            # with their own snapshot; ask_ladder_opp is NOT re-stamped, so on those
-            # legs it is the earlier book and may disagree with fillable_opp_sh.
-            # Read ask_ladder_opp against ask_flip/ask_ladder, never against a
-            # re-stamped opp scalar.
             ("ask_ladder", "TEXT"),                  # flip side (what t3/RE buys)
             ("ask_ladder_opp", "TEXT"),              # opp side (fade/swingfade)
             # THE ONE THAT MATTERS: was this leg inside the frozen cohort rule at the
@@ -3480,11 +3304,6 @@ def ensure_table():
             # cohort without re-deriving it from re_flip_shadow and hoping the seq
             # dedup matches. An off-cohort leg is NOT evidence about the +8.9pp read.
             ("cohort_qualified", "BOOLEAN"),
-            # SWINGFADE gate inputs (2026-07-23). Stamped on `swingfade` legs only.
-            # These are the three features the oppfade provenance set does NOT
-            # already carry, and without them a forward read cannot tell whether a
-            # leg was taken because the window was swinging or merely because it was
-            # cheap — which is the entire distinction this book is testing.
             ("swing_crossings", "INTEGER"),          # beat-price crossings pre-entry
             ("swing_up_exc_bps", "DOUBLE PRECISION"),
             ("swing_dn_exc_bps", "DOUBLE PRECISION"),
@@ -3578,10 +3397,6 @@ def upsert(leg):
         """), row)
 
 
-# --- T+2 -> T+3 shadow probe storage (separate table, additive; never touches
-# the trades pipeline). One row per distinct would-enter STATE per window, keyed
-# by (asset, window_anchor, seq). Join to {TRADES_TABLE} on window_anchor (is_t3)
-# for the T+3 comparison + settlement outcome. ------------------------------
 T2_PROBE_TABLE = "polymarket_updown_t2probe"
 _T2_PROBE_COLS = [
     "asset", "window_anchor", "seq", "window_start_utc", "slug", "dry_run",
@@ -3648,9 +3463,6 @@ _RE_FLIP_COLS = [
     "asset", "window_anchor", "seq", "window_start_utc", "slug", "dry_run",
     "decided_at", "elapsed_s", "t3_side", "flip_side", "flip_tier", "flip_dbps",
     "price_open", "price_now", "ask_flip", "ask_opp", "best_ask",
-    # flip CONTEXT (2026-07-13): the pre-flip excursion this flip reverses +
-    # intra-window ADX(short) slope. tier alone (dbps @ crossing) can't tell a
-    # 40bps move that reversed from a never-moved noise crossing; these can.
     "peak_excursion_bps", "retrace_frac", "adx_samples", "adx_slope",
     # REAL fillable depth on the flip token at decision time (2026-07-14): shares
     # resting at asks <= ask_flip + BUY_SLIP, i.e. what a FAK taker could actually
@@ -3677,23 +3489,8 @@ _RE_FLIP_COLS = [
     # compounds, so a vwap baked at log time would not be comparable across the run.
     # With the ladder, VWAP for ANY stake is recomputable retroactively.
     "touch_opp_sh", "opp_ask_ladder",
-    # T+3 ORIGIN + RULE-D COUNTERFACTUAL (2026-07-21). t3_tier/t3_bps are the
-    # ORIGINAL signal at the T+3 decision (NULL tier = sub-2bps); flip_tier is
-    # what the same move MATURED into by the time this row's ask qualified. The
-    # pair is the whole subject of rule D, and stamping it here means the scorer
-    # never has to join back to polymarket_updown_trades to reconstruct it.
-    # d_prune = would rule D have skipped this row (see _oppfade_prune_d). It is
-    # logged whether or not OPPFADE_PRUNE_D is enforcing, so the A/B is readable
-    # from one table: with the flag OFF every d_prune=TRUE row is a trade we DID
-    # take and D would not have.
     "t3_tier", "t3_bps", "d_prune",
     "adx_chg_pct",
-    # SWING PATH at the flip (2026-07-28) — the raw inputs to the swingfade
-    # excursion gate, so that axis is never reconstructed again. `adverse` is
-    # path_max_up_bps when flip_side='Up' (we buy Down) and path_max_dn_bps
-    # otherwise. swingfade_adverse_max records the cap IN FORCE on this row:
-    # NULL/0 = the adverse leg was disarmed, so armed and disarmed periods are
-    # separable in one query and can never be silently blended.
     "path_max_up_bps", "path_max_dn_bps", "cross_count", "swingfade_adverse_max",
 ]
 
@@ -3788,10 +3585,6 @@ def ensure_re_flip_shadow_table():
                            ("path_max_up_bps", "DOUBLE PRECISION"),
                            ("path_max_dn_bps", "DOUBLE PRECISION"),
                            ("cross_count", "INTEGER"),
-                           # effective adverse cap at decision time (0/NULL = the
-                           # leg was disarmed on this row) — records WHICH REGIME
-                           # each row was written under, so an armed period and a
-                           # disarmed one can never be blended by accident.
                            ("swingfade_adverse_max", "DOUBLE PRECISION")):
             c.execute(text(
                 f"ALTER TABLE {RE_FLIP_SHADOW_TABLE} "
@@ -3888,10 +3681,6 @@ def db_legs(max_age=0.0):
         return []
 
 
-# ---------------------------------------------------------------------------
-# Live executor (only constructed when DRY_RUN=0 and a key is available).
-# All order placement is isolated here; the Bot's dry-run path never touches it.
-# ---------------------------------------------------------------------------
 class LiveExecutor:
     def __init__(self, secure_client, wallet, private_key=None, active_proxy=None):
         self.c = secure_client
@@ -4475,7 +4264,6 @@ class BookFeed:
             return
         self._resync_at = now
         await self.stop()
-        # Require fresh subscription snapshots; never seed depth from touch.
         for token in want:
             self._books.pop(token, None)
         try:
@@ -4587,9 +4375,6 @@ class BookFeed:
             if not math.isfinite(advertised):
                 mismatch = True
                 continue
-            # The venue advertises an EMPTY side as best_bid 0 / best_ask 1.
-            # That agrees with a book that has no levels on that side; it is
-            # not a mismatch (and must not trigger a resubscription).
             if (advertised <= 0) if reverse else (advertised >= 1):
                 mismatch |= cached is not None
                 continue
@@ -4635,8 +4420,6 @@ class Bot:
         self.fade_base = fade_capital()       # fade+hfade pool (24h daily)
         self.flip_base = flip_capital()       # flip pool (24h daily)
         self.oppfade_base = oppfade_capital() # cheap-opp fade pool (24h daily)
-        # LIVE reconciled wallet balance — refreshed on a throttle in tick(); used
-        # only as the affordability CAP on a stake (never overspend the wallet).
         self._live_usdc = None
         self._live_usdc_ts = 0.0
         self._pm_recon_ts = 0.0
@@ -4909,18 +4692,9 @@ class Bot:
             "expiry": anchor + WINDOW_S,
             "slug": None, "up_token": None, "down_token": None, "condition_id": None,
             "price_open": None,            # Chainlink (resolution baseline)
-            # FIRST-TOUCH state, latched by _t2_probe over 0..SWINGFADE_ELAPSED_MIN.
-            # sf_pre_ticks starts at 0 so a window we joined LATE (restart mid-window)
-            # fails the coverage floor and the condition refuses to arm, rather than
-            # reading "never saw a cheap ask" as "the ask was never cheap".
             "sf_pre_ticks": 0,
             "sf_min_pre_ask": None,
             "faded": False,                # ONE fade per window — no re-fading a failed reversal
-            # ONE oppfade ATTEMPT per window (2026-07-20). Separate from
-            # open_leg because a REJECTED order must consume the window too, and
-            # open_leg means "a real position to manage" — parking a non-staked leg
-            # there would send it through manage()/settlement and silence the
-            # re-flip shadow logging that generates this book's own entries.
             "oppfade_done": False,
             # swingfade claims its window independently of oppfade — the two are
             # SEPARATE books on the same primitive and may both fire in one window.
@@ -4937,17 +4711,6 @@ class Bot:
             # open_leg = the one ACTIVELY-MANAGED staked leg (t3/fade/hfade), or None.
             # NOT "the only position": hold-to-settle books park in hold_legs below.
             "open_leg": None,
-            # HOLD-TO-SETTLE legs (swingfade today). Split out 2026-07-29 so a t3
-            # stake and a swingfade stake can co-exist in ONE window — the books are
-            # independent and the owner wants one of each. Before this they shared
-            # open_leg, and the re-flip block that swingfade lives inside only runs
-            # while `open_leg is None`, so ANY t3 stake silently suppressed swingfade
-            # for that window. They fire at the same instant (DECISION_OFFSET_S=180 ==
-            # SWINGFADE_ELAPSED_MIN=180), so the collision was total, not occasional.
-            # manage() already returns early for these books. settle() iterates
-            # w["legs"] but gates finalization on being a POSITION, so it must check
-            # hold_legs too — it did NOT when this slot was introduced, which hung
-            # the 07-29 21:48 leg OPEN with no P&L and no redeem. See settle().
             "hold_legs": [],
             "staked_count": 0,     # staked legs opened this window (ALL books)
             "t3_staked": False,    # this window's ONE t3 stake is spent
@@ -5037,11 +4800,6 @@ class Bot:
                 if sh:
                     break
             bal = await self.executor.usdc_balance()
-            # Wallet telemetry is live, unlike the staking bankroll. Publish the
-            # post-stake PM collateral as soon as reconciliation reads it so the
-            # dashboard updates after every real fill. This deliberately does NOT
-            # call cap_capital_to_wallet(); configured bankroll reconciliation is
-            # daily-only in tick() at the UTC compounding boundary below.
             if bal is not None:
                 self._live_usdc = bal
                 self._live_usdc_ts = time.time()
@@ -5059,7 +4817,6 @@ class Bot:
                   f"exchange {sh:.2f}sh @{avg} · USDC ${leg['recon_usdc_after']}",
                   flush=True)
         except Exception as e:
-            # reconciliation is an observer: it must never take the bot down
             print(f"[{datetime.now(timezone.utc):%H:%M:%S}] RECON FAILED "
                   f"L{leg.get('leg')}: {type(e).__name__}: {str(e)[:100]}",
                   flush=True)
@@ -5198,11 +4955,6 @@ class Bot:
             return 0.0, 0.0
         return stake_usd / ask, stake_usd
 
-    # _fade_binance_confirms() DELETED 2026-07-30. It required the leading Binance
-    # momentum to be turning against the T+3 side by >= the surest-only bar, and it
-    # was the only thing lifting P(reversal) above the market-implied fade price.
-    # Nothing Chainlink-native replaces it yet, so the fade books keep no confirmation
-    # signal at all — they remain SHADOW and must not be armed live on this basis.
 
     def _fade_daily_ok(self):
         """Rolling 24h cap: fire only the FADE_MAX_PER_DAY surest reversals/day, not
@@ -5253,7 +5005,6 @@ class Bot:
         our_ask = p.get("best_ask") if p.get("token") else p.get("mod_ask")
         if side is None or our_token is None or our_bid is None or our_ask is None:
             return
-        # our side must be expensive enough that the opposite is cheap (~9:1 zone)
         if our_ask < 1 - HFADE_MAX_OPP_ASK - 0.01:
             return
         # ADX floor (2026-07-13 loser analysis): only fade a STRONG move
@@ -5261,13 +5012,6 @@ class Bot:
             return
         if self._reversal_pred(our_token, our_bid, our_ask) is not True:
             return
-        # The Binance-lead confirmation gate that used to sit here is gone (2026-07-30).
-        # NOTE this DID enforce in this deployment: the service unit set
-        # POLYMARKET_FADE_REQUIRE_BINANCE=1, so an un-confirmed hfade was skipped.
-        # Removing it therefore makes hfade fire MORE often, with no confirmation at
-        # all. Tolerable only because fade/hfade are shadow at 0% capital share
-        # (POLYMARKET_FADE_CAPITAL_SHARE=0.0) — they must not be armed live until a
-        # Chainlink-native confirmation is built and validated.
         opp = w["down_token"] if side == "Up" else w["up_token"]
         fade_side = "Down" if side == "Up" else "Up"
         try:
@@ -5277,7 +5021,6 @@ class Bot:
         if not oa or not ob:
             return
         opp_ask, opp_bid = oa[0][0], ob[0][0]
-        # only the REACHABLE band: too-cheap (deep-OTM) reversals never happen
         if not (HFADE_MIN_OPP_ASK <= opp_ask <= HFADE_MAX_OPP_ASK) or opp_ask - opp_bid > MAX_SPREAD:
             return
         fsh, _ = self.size_position(None, opp_ask, book="hfade")
@@ -5331,8 +5074,6 @@ class Bot:
             p["reason"] = "no price"
             return p
         if price_now is None:
-            # Chainlink-only since 2026-07-30: no price means no decision. There is
-            # no second feed to reach for, so the window simply does not trade.
             p["reason"] = "no chainlink price"
             return p
         dbps = (price_now - w["price_open"]) / w["price_open"] * 1e4
@@ -5341,10 +5082,6 @@ class Bot:
         adx = w.get("adx")
         p.update({"dbps": round(dbps, 3), "label": label, "acc": acc,
                   "side": side, "price_now": price_now})
-        # The Binance-early direction (Binance's own open->now delta, logged beside
-        # the Chainlink call to measure the look-ahead edge) is REMOVED 2026-07-30.
-        # It was measurement scaffolding: DECISION_FEED could have been switched to it,
-        # never was, and the measurement it fed is what refuted the idea.
 
         # --- DYNAMIC-CLASSIFICATION features (log-only, computed for EVERY tier
         # incl no-stake) — to later replace the static bps->tier->stake map.
@@ -5459,10 +5196,6 @@ class Bot:
         if _t3_shadow and not (0.0 < best_ask < 1.0):
             p["reason"] = f"invalid shadow ask ({best_ask!r})"
             return p
-        # T3 ask ceiling is an execution invariant, not merely a signal-time
-        # quote filter. 0.80 used to let FAK orders walk into the 0.90 book
-        # that does not fill at the quote. Apply T3_ASK_CEIL (0.68) before both
-        # the bank-book and leftover legacy branches.
         _t3_shadow = bool(p.get("t3_shadow_challenger"))
         _t3_hard_ceil = (T3_ASK_CEIL if T3_ASK_CEIL is not None else MAX_ENTRY_ASK)
         if best_ask > _t3_hard_ceil and not _t3_shadow:
@@ -5502,10 +5235,6 @@ class Bot:
             if not _ok2:
                 p["reason"] = f"t3 book: {_why2}"
                 return p
-            # LAST-TICK GATE (2026-09-28): the latest raw tick must still be on the
-            # call's side of the open by > T3_LASTTICK_MIN_BPS. SHADOW unless config
-            # `t3_lasttick_gate_live`=1 (read per decision, no restart); fail-closed
-            # on a missing tick only when live. Every row carries last_tick_bps.
             if is_t3 and not _t3_shadow:
                 _lt = p.get("last_tick_bps")
                 _lt_ok = (_lt is not None
@@ -5548,8 +5277,6 @@ class Bot:
         _t3_exec_ceiling = 0.99 if _t3_shadow else (
             T3_ASK_CEIL if T3_ASK_CEIL is not None else MAX_ENTRY_ASK)
         t3_cap = min(best_ask + T3_PAYUP, _t3_exec_ceiling)
-        # Fillable at THIS ask, not at 0.90. Quote-only sweep must cover the
-        # ticket before we allow a +1c pay-up on the live FAK.
         if not _t3_shadow:
             _q_ok, _q_frac = t3_ask_fillable(asks, stake_usd, best_ask)
             p["t3_quote_fill_frac"] = _q_frac
@@ -5581,9 +5308,6 @@ class Bot:
                                   if avg is not None and best_ask else None),
         })
         if avg is None or fill_frac < T3_MIN_FILL_FRAC:
-            # Say WHICH constraint bound. The old message named the book when the
-            # book was almost never the problem, and cost ~70x the book's frequency
-            # before anyone could see that from the reason text alone.
             p["reason"] = (f"insufficient book depth ({fill_frac:.0%} of "
                            f"${stake_usd:.2f} fillable to {t3_cap:.2f}; "
                            f"{p['t3_depth_quote_sh']:.1f}sh at quote vs "
@@ -5673,13 +5397,6 @@ class Bot:
             leg["ask_ladder"] = p.get("ladder_up") if _up else p.get("ladder_down")
             leg["ask_ladder_opp"] = (p.get("ladder_down") if _up
                                      else p.get("ladder_up"))
-        # T3 EXECUTION PROVENANCE (2026-08-06). Stamped on EVERY leg plan_entry got
-        # far enough to price — STAKED OR NOT — because the whole point is that a
-        # refusal must be diagnosable without a replay. The old "insufficient book
-        # depth" row recorded nothing about the ticket, so for three weeks it was
-        # impossible to tell from the table that the book was rejecting its own
-        # 1.5-share order against a 122-share touch. Ticket, target, cap, sweep,
-        # fill fraction and depth at three price points are now all columns.
         for _k in ("t3_ticket_usd", "t3_target_sh", "t3_cap_px", "t3_sweep_sh",
                    "t3_sweep_usd", "t3_sweep_avg", "t3_fill_frac",
                    "t3_depth_quote_sh", "t3_depth_1c_sh", "t3_depth_cap_sh",
@@ -5871,9 +5588,6 @@ class Bot:
         w["reflip_last_key"] = key
         ask_flip = p.get("ask_up") if fside == "Up" else p.get("ask_down")
         ask_opp = p.get("ask_down") if fside == "Up" else p.get("ask_up")
-        # OPP-side book at decision (the cheap side we'd BUY): best bid + the size
-        # a fresh maker BUY would rest behind. WS-cache only, try/excepted — pure
-        # logging, must never disturb the shadow path. (2026-07-16)
         opp_token = w.get("down_token") if fside == "Up" else w.get("up_token")
         bid_opp = self._cached_best_bid(opp_token)
         _oa2, queue_opp = self._cached_ask_queue(opp_token)
@@ -5899,17 +5613,9 @@ class Bot:
             cur_t3 = _mv if t3_side == "Up" else -_mv
         retrace = ((peak_exc - cur_t3) / peak_exc
                    if (peak_exc and cur_t3 is not None) else None)
-        # REAL fillable depth on the flip token: shares resting at asks a FAK taker
-        # could sweep (price <= ask_flip + BUY_SLIP). ~0 here = a phantom ask with no
-        # book behind it → the "no orders found to match FAK" rejections. Isolated /
-        # best-effort: WS-cached (book_levels prefers the warm feed), try/excepted so
-        # it can never disturb the shadow logging.
         fillable_sh = None
         try:
             flip_token = w.get("up_token") if fside == "Up" else w.get("down_token")
-            # WS cache ONLY (no REST fallback) — this runs on every flip; a blocking
-            # REST book fetch here would slow the loop. plan_entry just read this
-            # token's ask, so the feed is warm. None cache -> leave depth unknown.
             lv = (self.bookfeed.levels(flip_token)
                   if (self.bookfeed is not None and flip_token is not None) else None)
             if lv is not None and ask_flip is not None:
@@ -5918,11 +5624,6 @@ class Bot:
                 fillable_sh = round(sum(sz for px, sz in _asks if px <= cap), 2)
         except Exception:
             fillable_sh = None
-        # Same, for the OPP token — the side OPP-FADE actually BUYS (2026-07-19).
-        # fillable_sh above is the FLIP token, so it cannot answer "would our opp
-        # buy have filled"; bid_opp/queue_opp only cover the MAKER route. This is
-        # the taker depth: shares at asks <= ask_opp + BUY_SLIP. Same WS-cache-only,
-        # try/excepted contract — pure logging, never disturbs the shadow path.
         fillable_opp_sh = None
         touch_opp_sh = None
         opp_ask_ladder = None
@@ -5952,11 +5653,6 @@ class Bot:
             fillable_opp_sh = None
             touch_opp_sh = None
             opp_ask_ladder = None
-        # bin_mom_bps on the flip shadow row was the Binance leading momentum at flip
-        # time (2026-07-14), logged to score a "Binance disagrees with the flip side"
-        # gate. REMOVED 2026-07-30 with the rest of the lead; the column stays but is
-        # written NULL from here on, so any cohort read must split on the 07-30 vintage
-        # rather than treat NULL as "no momentum".
         _bin_mom = None
         # computed once — logged below AND read by the live oppfade gate that follows
         _adx_sl = adx_slope(w["adx_series"])
@@ -5978,9 +5674,6 @@ class Bot:
             "elapsed_s": int(now - w["window_anchor"]),
             "t3_side": t3_side,
             "flip_side": fside,
-            # sub-WEAK crossing (|move| < 2bps) has no tier -> label None; store an
-            # explicit "<2bps" bucket so the column is never NULL and the developed
-            # WEAK/MODERATE re-fire rows (dedup key incl. label) split cleanly.
             "flip_tier": _flip_tier,
             "flip_dbps": p.get("dbps"),
             # rule-D origin + counterfactual (logged on EVERY row, enforced only
@@ -6225,14 +5918,6 @@ class Bot:
                       f"— stake ${stake_usd:.2f} < ${MIN_ORDER_USD:.2f} min "
                       f"(wallet ${_wallet:.2f}, daily cap ${_cap:.2f}). "
                       f"QUALIFIED BUT NOT BET.", flush=True)
-                # DURABLE, not just journal (2026-07-22). The journal is the reason
-                # this failure hid for two days: it printed nothing, and nothing is
-                # not queryable. A MISSED row means "the cohort said bet and we could
-                # not", which is a DIFFERENT failure from "we bet and lost" and has
-                # to be countable separately — the two 12.5x winners we never fired
-                # on are worth more than every loss the book has taken.
-                # staked=False so it can never touch P&L; settlement still stamps
-                # `hit`, so a later read can price exactly what the miss cost.
                 _miss = self._new_leg(w, len(w["legs"]), is_t3=False)
                 await _offload(self._stamp_signal, _miss, p)
                 _miss["predicted_side"] = "Down" if fside == "Up" else "Up"
@@ -6255,21 +5940,12 @@ class Bot:
                 w["oppfade_done"] = True
                 upsert(_miss)
             if stake_usd >= MIN_ORDER_USD:
-                # Consume the window on the ATTEMPT, fill or not. The scorer dedups
-                # on the EARLIEST qualifying seq, so a retry at a later seq is an
-                # entry the +8.9pp cohort never scored — same reasoning as the flip
-                # book's no-resend-on-kill rule. REVERT: drop this line to retry.
                 w["oppfade_done"] = True
                 # Price cap, not a slippage tolerance: the cohort is DEFINED by
                 # ask<=cap, so a fill anywhere at or under it is the bet we scored.
                 # A fill above it is a different (unvalidated) cohort — refuse it.
                 avg, sh, ok, err = await self.executor.buy(
                     opp_token, stake_usd, ask_opp, max_price=OPPFADE_ASK_MAX)
-                # IMMEDIATE RETRY ON KILL (2026-07-21). ONE re-fire, wider
-                # limit, no loop — a second kill is final. The first FAK is dead
-                # (fill-and-kill never rests), so there is no double-fill risk.
-                # We read the book BEFORE re-firing purely to record the ask at
-                # kill; the order itself needs no quote (max_price is absolute).
                 retry_of_kill = None
                 retry_ask_at_kill = None
                 retry_rt_s = None
@@ -6361,10 +6037,6 @@ class Bot:
                         ask_opp=ask_opp, adx_slope=_adx_sl, retrace=retrace,
                         flip_tier=_flip_tier, fillable_sh=fillable_opp_sh,
                         touch_sh=touch_opp_sh)
-                    # cash trail: stake_usd is NOTIONAL (shares x price); the wallet
-                    # is debited notional + this fee. Keep them separate so the two
-                    # never get conflated again — settlement P&L nets the fee via
-                    # taker_pnl(), this column is what reconciles to the statement.
                     leg["entry_fee_usd"] = round(
                         _taker_fee(sh or 0.0, fill_px), 4)
                     w["legs"].append(leg)
@@ -6379,13 +6051,6 @@ class Bot:
                           f"{p.get('label')}) -> {sh:.2f}sh @ {fill_px:.3f} "
                           f"(${leg['stake_usd']}) LIVE, held to settle", flush=True)
 
-        # ---------------- OPPFADE SHADOW (2026-07-26) ----------------
-        # Same gate as the live book, but the book is disarmed (or the bot is in dry
-        # run), so the fill is MODELLED against the real ask ladder and the row is
-        # written staked=False — it can never touch P&L, and settlement still stamps
-        # `hit`, so the forward read is queryable without reconstructing anything.
-        # Deliberately keeps the live gate's `open_leg is None` clause: this measures
-        # what oppfade WOULD have done alongside the other books, not standalone.
         if (_oppfade_gate and not _oppfade_live
                 and not (OPPFADE_PRUNE_D and _d_prune)):
             w["oppfade_done"] = True     # one shadow row per window, earliest seq
@@ -6395,10 +6060,6 @@ class Bot:
             _os_stake = round(_os_cap * OPPFADE_USABLE_FRAC * OPPFADE_STAKE_FRAC, 2)
             if _os_stake < MIN_ORDER_USD:
                 _os_stake = MIN_ORDER_USD
-            # Sweep at the cohort cap; a TOTAL kill re-fires once at the retry cap,
-            # matching the live retry-on-kill rule. Partials are NOT re-fired — the
-            # live oppfade path does not re-fire them either (that is swingfade's
-            # SWINGFADE_REFILL rule, and it must not leak into this book's model).
             _om_sh, _om_usd, _om_avg, _om_frac = sweep_ladder(
                 _opp_rungs, _os_stake, OPPFADE_ASK_MAX)
             _os_retry = False
@@ -6416,7 +6077,7 @@ class Bot:
             _os_leg["shares"] = floor_shares(_om_sh)      # match the live path
             _os_leg["stake_usd"] = round(_om_usd, 2)
             _os_leg["intended_stake_usd"] = round(_os_stake, 2)
-            _os_leg["staked"] = False                     # SHADOW: never real P&L
+            _os_leg["staked"] = False
             _os_leg["status"] = "SHADOW"
             _os_leg["retry_of_kill"] = _os_retry or None
             _os_leg["no_stake_reason"] = (
@@ -6469,10 +6130,6 @@ class Bot:
                         w, p, "swingfade", fside, ask_opp, opp_token,
                         fillable_sh, fillable_opp_sh, _sf_fill_why,
                         elapsed_s=_sf_elapsed)
-        # Observability: journal the FIRST refusal per window. Without this a gate
-        # that never fires is indistinguishable from a gate that is never reached —
-        # which is exactly how the oppfade MIN_ORDER skip hid for two days and cost
-        # two 12.5x winners. Once per window, so it cannot flood the log.
         if (ASSET in ("BTC", "ETH") and opp_token is not None
                 and not w["swingfade_done"] and not _sf_ok
                 and not w.get("swingfade_logged")):
@@ -6556,9 +6213,6 @@ class Bot:
                         opp_token, _sf_stake, ask_opp, max_price=_sf_fak_cap)
                     if ok and sh:
                         _sf_leg["entry_price"] = round(avg or ask_opp, 4)
-                        # shares FLOORED (never round up past the on-chain balance —
-                        # see floor_shares); stake/fee stay on the RAW fill because
-                        # that is what the wallet was actually debited.
                         _sf_leg["shares"] = floor_shares(sh)
                         _sf_leg["stake_usd"] = round(sh * (avg or ask_opp), 2)
                         _sf_leg["entry_fee_usd"] = round(
@@ -6602,8 +6256,6 @@ class Bot:
                         f"{_sf_place_why}"
                         + (" · bot DRY-RUN" if not self.live
                            else " · book disarmed"))
-                # provenance: the gate inputs AS READ, so a forward read never has to
-                # guess which rule fired. cohort_qualified is True by construction here.
                 stamp_oppfade_provenance(
                     _sf_leg, seq=seq, elapsed_s=_sf_elapsed, ask_opp=ask_opp,
                     adx_slope=_adx_sl, retrace=retrace, flip_tier=_flip_tier,
@@ -6614,9 +6266,6 @@ class Bot:
                 _sf_leg["swing_dn_exc_bps"] = round(
                     w.get("path_max_dn_bps") or 0.0, 2)
                 _sf_leg["swing_refill_usd"] = round(_sf_refill_usd, 2) or None
-                # Which regime this leg was taken under (2026-07-28). 0 = the adverse
-                # leg was disarmed; >0 = enforcing at that cap. Stamped per leg so a
-                # later read never has to date-match against a config change.
                 _sf_leg["swing_adverse_max"] = _sf_amax or 0.0
                 _sf_leg["swing_adverse_bps"] = round(
                     (w.get("path_max_up_bps") if fside == "Up"
@@ -6647,10 +6296,6 @@ class Bot:
                 print(f"[{datetime.now(timezone.utc):%H:%M:%S}] FLIP-SKIP "
                       f"{w['slug']} · {_consensus_why}", flush=True)
                 return
-            # VALIDATED STAKE GATE (continuous flip book only; the one-shot plumbing
-            # order intentionally bypasses it). Match the shipped research cohort:
-            # cheap R:R ask AND a fully-crossed / developed flip. NULL retrace (no
-            # feed coverage yet) does NOT qualify — same as the dashboard model.
             if flip_live and (ask_flip > FLIP_STAKE_MAX_ASK
                               or retrace is None or retrace < FLIP_RETRACE_LO):
                 print(f"[{datetime.now(timezone.utc):%H:%M:%S}] FLIP-SKIP "
@@ -6706,7 +6351,7 @@ class Bot:
                 w["open_leg"] = leg          # held to settle; manage() skips flip
                 w["staked_count"] += 1
                 if flip_oneshot:
-                    _consume_oneshot("flip")  # auto-off: never fire again unarmed
+                    _consume_oneshot("flip")
                 upsert(leg)
                 print(f"[{datetime.now(timezone.utc):%H:%M:%S}] FLIP-LIVE "
                       f"{w['slug']} {fside} ({p.get('label')}) -> {sh:.2f}sh "
@@ -6806,7 +6451,6 @@ class Bot:
         # Only attach WS receipt time if its current best ask matches this decision.
         cached_best = min((p for p, size in cached_asks.items() if size > 0), default=None)
         quote_book_received_at = cached_received_at if cached_best is not None and abs(cached_best-touch) < 1e-9 else None
-        # Read venue cash for every TWAP decision; never use paper equity as cash.
         try:
             if getattr(self, "executor", None) is None:
                 raise ValueError("PM balance reader unavailable")
@@ -7240,18 +6884,6 @@ class Bot:
         and the ask at that time. Fully isolated: callers wrap this in try/except."""
         p = await self.plan_entry(w, now)
 
-        # FIRST-TOUCH LATCH — must run BEFORE the no-material-change dedup below, or
-        # a quiet book (unchanged asks poll after poll) would be counted once and the
-        # window would fail the coverage floor for want of ticks that did happen.
-        # Counts every pre-band poll we actually saw and latches whether the CHEAP
-        # side ever traded at/below the ceiling. This is the live half of the
-        # SWINGFADE_FIRST_TOUCH_CEIL condition; see swingfade_ok().
-        # Records the MINIMUM cheap-side ask seen, NOT a ceiling comparison: the
-        # threshold is applied once at decision time in swingfade_ok(). get_config()
-        # is an uncached DB round trip, and calling it here would put one on a ~1/s
-        # path inside the event loop — the exact blocking-call shape that starved the
-        # WS book for 45 minutes on 2026-07-28. Latching the raw minimum also means a
-        # mid-window ceiling change re-reads correctly instead of using a stale latch.
         _ft_elapsed = now - w["window_anchor"]
         if _ft_elapsed < SWINGFADE_ELAPSED_MIN:
             _au, _ad = p.get("ask_up"), p.get("ask_down")
@@ -7262,9 +6894,6 @@ class Bot:
                 if _prev is None or _cheap < _prev:
                     w["sf_min_pre_ask"] = _cheap
 
-        # EARLY-MAKER PROBE — fires BEFORE the no-material-change dedup below, so a
-        # quiet book (exactly the case we want to measure) can never skip it. Once
-        # per window, telemetry only. See EARLY_MAKER_PROBE_S.
         _em_elapsed = now - w["window_anchor"]
         if (EARLY_MAKER_PROBE_S > 0 and SHADOW_FILL and self.bookfeed is not None
                 and not w.get("early_maker_probed")
@@ -7299,17 +6928,6 @@ class Bot:
         w["t2_last_key"] = key
         seq = w["t2_seq"]
         w["t2_seq"] = seq + 1
-        # PERSISTENCE SWITCH (2026-08-04): the T+90s early-entry question this
-        # table was built to answer is CLOSED (not viable), so the ~25k rows/day it
-        # writes are dead weight. Everything ABOVE this point still runs — the
-        # first-touch latch (sf_pre_ticks / sf_min_pre_ask) and the early-maker probe
-        # are LIVE state feeding swingfade_ok(), NOT calibration. Do NOT reach for
-        # POLYMARKET_T2_PROBE=0 to stop the rows: that skips the whole _t2_probe call
-        # at the tick site, sf_pre_ticks never increments, and swingfade_ok() then
-        # fails closed on "pre-band coverage 0 < 20" — the book silently stops firing
-        # and looks like it merely never qualified. This flag is the only safe knob.
-        # NOTE: turning persistence off also ends pm_breach30_shadow, which
-        # reconstructs the first 30s of each window from these rows.
         if not T2_PROBE_PERSIST:
             return
         upsert_t2_probe({
@@ -7349,9 +6967,6 @@ class Bot:
         if is_t3:
             self._tmark("plan")
         idx = len(w["legs"])
-        # T3 primary-only: a later plan refresh must remain observable, but can
-        # never reach any staking route. Put this before collect-only, cap, fade
-        # and continuation branches so the invariant is fail-closed.
         if T3_BOOK_ON and T3_BOOK_PRIMARY_ONLY and not is_t3:
             await self._maybe_log_revision(
                 w, p, force=True,
@@ -7367,10 +6982,6 @@ class Bot:
                   else w["staked_count"] >= MAX_ENTRIES_PER_WINDOW)
 
         if self.collect_only:
-            # collect-only: record the eval leg + fire the fill/reversal probe on
-            # the would-be entry (and MODERATE), never trade / never record P&L.
-            # Keeps direction-accuracy, observed-ask and reversal-signal data
-            # flowing whether trading is off (trading_enabled=0) or DATA_ONLY.
             if is_t3 or p["ok"]:
                 leg = self._new_leg(w, idx, is_t3=is_t3)
                 await _offload(self._stamp_signal, leg, p)
@@ -7479,13 +7090,6 @@ class Bot:
                 if favg is None or ffilled < MIN_SHARES:
                     return
                 entry_px = opp_bid if FADE_MAKER else favg
-                # ONE-SHOT LIVE test override (default OFF): normally fade is model-
-                # only when FADE_SHADOW is on, but an armed `fade_live_oneshot` lets
-                # ONE small real fade order through to exercise the executor path,
-                # then auto-disarms. Sizes to the tiny test USDC, not the book frac.
-                # Calendar veto on BOTH, and the one-shot's precedence read off the
-                # raw toggle — see the flip block for why the vetoed value must not
-                # be what arms the one-shot.
                 _fade_toggle = _book_live("fade", not FADE_SHADOW)
                 _fade_dow_ok = dow_stake_ok(w["window_start_utc"])[0]
                 _fade_live = _fade_toggle and _fade_dow_ok
@@ -7533,11 +7137,6 @@ class Bot:
                 return
             # else: TAKER T+3 continuation
             token, avg, filled = p["token"], p["avg"], p["shares"]
-            # Default FALSE (2026-07-27): shadow must be fail-safe. t3 was the
-            # only book whose fallback was LIVE, so deleting the `t3_live` config row
-            # (as opposed to setting it 0) would have silently armed it on the next
-            # tick — no restart, no banner change. Liveness now requires the row to
-            # say so explicitly. No behaviour change while t3_live=0 exists.
             _t3_order_sent = (self.live and book_stakes_now(
                 "t3", False, w["window_start_utc"])
                 and three_source_consensus_ok(
@@ -7609,9 +7208,6 @@ class Bot:
             await _offload(self._stamp_signal, leg, p)
             leg["token_id"] = str(token)
             leg["entry_price"] = round(avg, 4)
-            # FLOOR, never round: `round(sh, 2)` can land above what we actually
-            # hold and PM then rejects the whole sell for the life of the window.
-            # Every other book already uses floor_shares(); t3 was the last holdout.
             leg["shares"] = floor_shares(filled)
             leg["stake_usd"] = round(filled * avg, 2)
             # REALISED vs MODELLED, stamped only when an order really went out, so
@@ -7635,19 +7231,12 @@ class Bot:
                   f"{p['side']} {p['label']} {p['dbps']:+.1f}bps -> {filled:.1f}sh "
                   f"@ {avg:.3f} taker {'LIVE' if self.live else 'DRYRUN'}", flush=True)
             upsert(leg)
-            # The T3 continuation route was the only real taker path that did not
-            # reconcile its acknowledged fill against the exchange position.
-            # Only schedule this when an order was actually sent; modelled T3 legs
-            # must remain free of exchange evidence.
             if _t3_order_sent:
                 asyncio.create_task(self._reconcile_stake(
                     leg, str(token), filled))
             return
 
         token, avg, filled = p["token"], p["avg"], p["shares"]
-        # Maker economics: we rest at the bid (never cross), so the modelled fill
-        # price is the bid, not the taker walk-fill avg. Sizing above stays ask-
-        # based on purpose -- that's the conservative (stricter) breakeven gate.
         if MAKER_MODE:
             avg = p["best_bid"]
         if self.live:
@@ -7696,8 +7285,6 @@ class Bot:
               f"{filled:.1f}sh @ {avg:.3f} (${leg['stake_usd']}) "
               f"{'LIVE' if self.live else 'DRYRUN'}", flush=True)
         upsert(leg)
-        # DRY-RUN: shadow-log realistic maker fill (queue depth + volume) vs the
-        # optimistic bid-fill recorded above. Background task — never blocks tick.
         if SHADOW_FILL and MAKER_MODE and not self.live and self.bookfeed is not None:
             asyncio.create_task(self._shadow_fill_log(
                 token, "BUY", filled, p["best_bid"], p["best_ask"],
@@ -7723,8 +7310,6 @@ class Bot:
         if leg.get("book") in ("fade", "hfade"):
             if FADE_SL_FRAC <= 0:
                 return
-            # grace window: ignore first-tick noise for the first GRACE seconds
-            # after the fill, then let the salvage arm on the next poll.
             if FADE_SALVAGE_GRACE_S > 0:
                 held_s = (datetime.now(timezone.utc)
                           - leg["decided_at"]).total_seconds()
@@ -7775,12 +7360,6 @@ class Bot:
             return ((side == "Up" and dbps < -SL_REVERSAL_BPS)
                     or (side == "Down" and dbps > SL_REVERSAL_BPS))
 
-        # Reversal on the CHAINLINK move (open -> now). This used to be computed on
-        # BOTH feeds, with EXIT_REVERSAL_FEED defaulting to "binance" so the trigger
-        # fired ~3s early off Binance's own open->now delta. Binance-only as of
-        # 2026-07-30: the exit loses that head start but is now measured on the feed
-        # that decides the payout, so it can no longer fire on a divergence that never
-        # reaches the settlement price.
         dbps_now = (price_now - w["price_open"]) / w["price_open"] * 1e4
         reversed_against = _rev(dbps_now)
         hts = HOLD_TO_SETTLE and leg.get("book") == "t3"
@@ -7827,9 +7406,6 @@ class Bot:
                 self.close_leg(w, leg, reason, exit_px)
                 return
             if self.live and MAKER_MODE:
-                # Post-only exit from the ask, repricing toward mid; tolerate
-                # partial fills across ticks. If nothing fills we hold the
-                # remainder to the next tick / settlement -- never cross.
                 remaining = leg["shares"] - leg.get("_sold", 0.0)
                 avg2, sh2, ok, err = await self.executor.sell_maker(
                     token, remaining, best_bid, best_ask)
@@ -8009,22 +7585,9 @@ class Bot:
             print(f"[{datetime.now(timezone.utc):%H:%M:%S}] REDEEM-ARM "
                   f"{w['slug']} at expiry (independent of Gamma)", flush=True)
 
-        # PM's resolved 1/0 outcome is the authority. This normally appears about
-        # a minute after expiry; defer rather than finalising from RTDS alone.
-        # Shadow settlement must track the PM UI's fast RTDS/TWAP result. Calling
-        # Gamma here first adds its 4s timeout to the ~3s poll cadence and turns a
-        # result available in seconds into a 7-10s dashboard gap. The independent
-        # 15s reconciliation sweep still fetches/stamps PM's official verdict.
-        # Live money continues to require that authority before closing/redeeming.
         pm_outcome = (None if DRY_RUN
                       else polymarket_resolved_outcome(w["slug"]))
         if pm_outcome is None:
-            # Gamma can lag several minutes even though the resolution-aligned
-            # RTDS close is already durable.  For rows with NO POSITION, expose
-            # that feed result immediately so the dashboard does not leave an
-            # expired window looking live.  This is display/scoring only: no P&L,
-            # redemption, or wallet state is touched, pm_outcome remains NULL,
-            # and the official verdict below overwrites/reconciles it later.
             if feed_outcome in ("Up", "Down", "Tie"):
                 for leg in w["legs"]:
                     if leg["status"] not in ("NO_STAKE", "WATCH"):
@@ -8068,13 +7631,6 @@ class Bot:
             # decided before then keep their scores; nothing new is stamped.
             if leg["predicted_side"] is not None and outcome in ("Up", "Down"):
                 leg["hit"] = (leg["predicted_side"] == outcome)
-            # A POSITION is either the actively-managed open_leg OR one parked in
-            # hold_legs (swingfade). The hold_legs split (2026-07-29) assumed this
-            # gate keyed off status alone — it does not, it keys off open_leg
-            # IDENTITY, so the first swingfade stake after that change (07-29 21:48,
-            # id 46172) got its outcome/hit stamped but hung OPEN forever: no
-            # exit_reason, no P&L, and — for a winner — no redeem enqueue. Identity
-            # compare, not `in`, because dict `in` is equality-by-content.
             _held = leg is w["open_leg"] or any(
                 leg is h for h in w.get("hold_legs") or ())
             if _held and leg["status"] == "OPEN":
@@ -8165,7 +7721,7 @@ class Bot:
             reference = await _offload(polymarket_window_reference, int(anchor))
             settle_px = reference["price_settle"]
             open_px = price_open
-            if open_px is None:                     # never stamped — recover it too
+            if open_px is None:
                 open_px = reference["price_open"]
             pm_outcome = await _offload(polymarket_resolved_outcome, slug)
             if pm_outcome is None:
@@ -8205,7 +7761,6 @@ class Bot:
                 continue
             print(f"[{datetime.now(timezone.utc):%H:%M:%S}] SETTLE-DEFERRED {slug} "
                   f"L{legno} {reason} pnl=${pnl} (recovered from DB)", flush=True)
-            # A recovered WINNER still holds shares that must be redeemed on-chain.
             if won and self.live and TWO_BOOK and book in TAKER_HOLD_BOOKS:
                 try:
                     mt = await self.market_tokens(int(anchor))
@@ -8276,16 +7831,6 @@ class Bot:
         # while fades are in shadow and only these tiers place real T+3 trades.
         t3_qual = [l for l in t3 if l.get("tier") in STAKED_TIERS]
         t3_qual_wins = sum(1 for l in t3_qual if l["hit"])
-        # CALIBRATION vs the book — accuracy is NOT edge. A 94%-accurate tier is
-        # only worth staking if the market prices it BELOW 94%, and it does not:
-        # the tier is a function of |decision_bps| and the ask tracks the same move
-        # (corr 0.63), so the two are one variable. Qualified tiers quote ~0.96 mean
-        # -> 3.7% of them clear MAX_ENTRY_ASK, and the few that do are the ones the
-        # book singled out as doubtful (0.76-0.79 bucket: 78% priced, 50% won).
-        # This delta, not the accuracy, says whether any of it is monetizable.
-        # Measured on the ask-bearing subset ONLY, so the win-rate and the price
-        # describe the SAME legs (mixing them silently compares different cohorts).
-        # [[project_pm_ask_is_efficient_closed]]
         qual_ask = [(l, a) for l in t3_qual
                     if (a := _observed_ask(l)) is not None]
         qual_priced = qual_won = qual_z = None
@@ -8323,11 +7868,6 @@ class Bot:
                 "losses": sum(1 for l in sl if l["realized_pnl_usd"] < 0),
                 "net": round(sum(l["realized_pnl_usd"] for l in sl), 2) if sl else 0.0,
             }
-            # NOTE: the price-aware calibration for these tier cards (ask_n/priced/
-            # won_askset/edge_pp/z/be_wr/ev_per10/tot_per10) is computed
-            # DASHBOARD-side in inject_tier_calibration(), not here — it needs only
-            # durable table reads, so keeping it out of the bot means shipping a
-            # dash change never requires restarting the live trading process.
             if t == "MODERATE":
                 # Same cohort as dir_n above (T+3 decided legs), restricted to the
                 # ones carrying an observed ask — so "N asks <= cap" is comparable
@@ -8340,13 +7880,6 @@ class Bot:
                 ent["cap_pass"] = sum(1 for a in ms if a <= MAX_ENTRY_ASK)
             if ent["dir_n"] or ent["staked_n"]:
                 by_tier[t] = ent
-        # LIVE BOOK (display-only — no gate, sizing or order reads this). Top of
-        # book for BOTH tokens straight from the WS cache: ask = the price we'd BUY
-        # at, bid = the price we'd SELL at. `side` is the token we are actually on —
-        # the open position if we hold one, else the T+3 call; None before the call
-        # is made, where the dashboard falls back to the direction price has moved.
-        # Cache-only (never REST) so an absent/stale book degrades to None instead
-        # of adding latency to the trading loop.
         live_book = None
         try:
             _now = time.time()
@@ -8409,9 +7942,6 @@ class Bot:
                 "live": bool(self.live),
                 "dry_run": DRY_RUN,
                 "asset": ASSET,
-                # Calendar fields describe T3 only. Kept under the legacy names
-                # for dashboard compatibility; they must not be read as a global
-                # or swingfade block.
                 "skip_dow": sorted(PM_SKIP_DOW),
                 "dow_blocked": not dow_stake_ok()[0],
                 "dow_reason": dow_stake_ok()[1],
@@ -8450,14 +7980,6 @@ class Bot:
                 # per-book LIVE/SHADOW toggle state (dash-settable, read every tick).
                 # A book trades real only when the master live gate AND this are on.
                 "t3_live": _book_live("t3", False),   # fail-safe default, see manage()
-                # T3 BANK BOOK (2026-07-29). Published on the same principle as the
-                # SWINGFADE block below: the dash must render the rule this book is
-                # ACTUALLY running. Before this the payload carried `t3_live` and
-                # nothing else, so the header strip had no field to draw a bank-book
-                # line from and printed only "t3 0%" — which is the CAPITAL SHARE and
-                # is permanently 0 (the book compounds off its own P&L). An armed
-                # book was therefore indistinguishable from a dead one, exactly how
-                # the 07-29 non-deployment stayed hidden for a day (2026-07-30).
                 "t3_book_on": T3_BOOK_ON and not t3_entries_stopped(),
                 "t3_entries_stopped": t3_entries_stopped(),
                 "t3_first_principles": T3_FIRST_PRINCIPLES,
@@ -8490,8 +8012,6 @@ class Bot:
                 "t3_book_stake_frac": T3_BOOK_STAKE_FRAC,
                 "t3_book_stake_ceil": T3_BOOK_STAKE_CEIL,
                 "t3_book_min_stake": T3_BOOK_MIN_STAKE,
-                # execution rule — same reason the gates above are published: the
-                # dash must render the rule the book is ACTUALLY running.
                 "t3_payup": T3_PAYUP,
                 "t3_min_fill_frac": T3_MIN_FILL_FRAC,
                 # the book's OWN compounding bank + the stake it would send now
@@ -8802,7 +8322,7 @@ class Bot:
         sys.path.insert(0, ".")
         import pm_window_observer
         pm_window_observer.schedule(self, sys.modules[__name__])
-        import pm_shadow_arms  # read-only BTC EDGE shadow arms; never raises
+        import pm_shadow_arms
         pm_shadow_arms.tick(self, sys.modules[__name__])
         import pm_settlement_worker
         pm_settlement_worker.schedule(self, sys.modules[__name__])
@@ -8851,12 +8371,6 @@ class Bot:
                   flush=True)
             self.collect_only = collect_only
 
-        # compound: the bankroll rides the STRATEGY's equity (taker/skip), not the
-        # illusory maker P&L — refresh it before sizing.
-        # THROTTLED (2026-09-28): the two bankroll reads cost ~1-2s (3.3s under
-        # load) and ran EVERY tick, so the T+3 decision started ~7s late (T3-TIMING).
-        # Refresh every BANKROLL_REFRESH_S, and never in the T+3 quiet zone; P&L
-        # only moves on settlement, so a <=20s-old bankroll sizes identically.
         if (not hasattr(self, "_bank_ts")
                 or (now - self._bank_ts >= BANKROLL_REFRESH_S and not _near_t3)):
             self.bankroll = await _offload(self._strategy_bankroll)
@@ -8867,12 +8381,6 @@ class Bot:
             self._bank_ts = now
         self._tmark("bank")
 
-        # RECONCILED wallet balance (2026-07-22): PM's own COLLATERAL balance
-        # is ground truth. Refreshed whenever an executor exists — including a
-        # DRY-RUN read-only executor (see run()) — purely so the dashboard's "PM
-        # balance" strip is populated. The stake-affordability cap and daily
-        # capital snapshot below stay gated on `self.live`: a dry-run process must
-        # never mutate the config a live process sizes real stakes from.
         _wallet_just_refreshed = False
         if (getattr(self, "executor", None) is not None and not _near_t3
                 and now - self._live_usdc_ts > LIVE_USDC_REFRESH_S):
@@ -8931,9 +8439,6 @@ class Bot:
             if now - w["expiry"] > 6 * 3600:
                 del self.windows[a]
 
-        # DB-driven recovery for positions the in-memory path never booked (restart
-        # during a Chainlink outage, >6h prune, or a settle bug). Wrapped so it can
-        # never disturb the trading path.
         if ASSET != 'BTC' and now - getattr(self, "_deferred_sweep_ts", 0.0) >= DEFERRED_SETTLE_EVERY_S:
             self._deferred_sweep_ts = now
             try:
@@ -8947,7 +8452,6 @@ class Bot:
             self._schedule_redemption_recovery(time.time())
             await self._background_redemption_run()
 
-        # Housekeeping may cross a boundary; never discover the old tick anchor.
         now = time.time()
         anchor = int(now - (now % WINDOW_S))
         # ensure current window exists + has tokens + open price + ADX
@@ -8974,7 +8478,6 @@ class Bot:
         # price_open_binance (the Binance own-feed open that anchored every *_binance
         # look-ahead column) is no longer fetched — REMOVED 2026-07-30.
 
-        # Warm SDK metadata well before EDGE decisions; never caches prices.
         if self.live and self.executor is not None and w.get('up_token') and w.get('down_token'):
             import pm_order_metadata
             cache = getattr(self.executor,'_metadata_cache',None)
@@ -8999,11 +8502,6 @@ class Bot:
         elapsed = now - anchor
         self._tmark("win")
         if ready:
-            # FLIP-CONTEXT SAMPLER (isolated logging; never stakes/mutates trading
-            # state). Runs EVERY tick from window open so the pre-T+3 excursion (the
-            # move a later flip reverses) is captured, plus one ADX(short) sample per
-            # minute for the intra-window slope. Wrapped so an error here can never
-            # disturb the trading path below.
             try:
                 _pp = await _offload(underlying_price_now)
                 if _pp is not None and w["price_open"]:
@@ -9012,9 +8510,6 @@ class Bot:
                         w["path_max_up_bps"] = _mv
                     if -_mv > w["path_max_dn_bps"]:
                         w["path_max_dn_bps"] = -_mv
-                    # beat-price crossings for swingfade_ok(). Exact-zero ticks
-                    # carry no sign and must not reset the run, or a price sitting
-                    # on the open would inflate the count.
                     _sg = 1 if _mv > 0 else (-1 if _mv < 0 else 0)
                     if _sg:
                         if w["cross_last_sign"] and _sg != w["cross_last_sign"]:
@@ -9100,15 +8595,6 @@ class Bot:
                 # (incl. the reversal direction) clears all the gates
                 await self.try_enter(w, now, is_t3=False)
 
-            # RE-FLIP SHADOW (isolated logging; never stakes / mutates state). Fires
-            # regardless of the entry cap/cooldown, so it captures the flipped
-            # re-analysis + its ask even in capped windows.
-            # The `open_leg is None` clause was REMOVED 2026-07-29: swingfade lives
-            # inside this block, and gating it on a flat book meant a t3 stake killed
-            # swingfade for the whole window (both fire at t=180s, so always). The
-            # oppfade and flip one-shots inside re-check `open_leg is None`
-            # themselves, so they keep the old flat-only behaviour — only swingfade,
-            # which never had that clause, is freed to run alongside a t3 position.
             if (RE_FLIP_SHADOW and w["t3_done"]
                     and DECISION_OFFSET_S <= elapsed < LATE_ENTRY_CUTOFF_S):
                 try:
@@ -9279,15 +8765,6 @@ class Bot:
                 print(f"LIVE SETUP FAILED ({type(e).__name__}: {str(e)[:120]}); "
                       "staying read-only.", flush=True)
         elif DRY_RUN and pk:
-            # DRY-RUN with credentials on file: build the executor for a BALANCE
-            # READ ONLY so the dashboard's "PM balance" strip has something to show
-            # instead of a permanent "—". Deliberately skip .setup() — that calls
-            # setup_trading_approvals(), an on-chain write — and never flip
-            # self.live, so every order-placing path (all gated on `self.live and
-            # self.executor`) stays inert. LiveExecutor.create() itself only writes
-            # on-chain if the deposit wallet has never been deployed; for an
-            # account with real reconciled fills already on record that step is a
-            # no-op read (fetch_deployed -> True).
             try:
                 # Build an authenticated reader without wallet deployment or approvals.
                 with _order_proxy_env(""):

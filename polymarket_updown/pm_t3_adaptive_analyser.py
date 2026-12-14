@@ -72,8 +72,6 @@ def load(cur, asset):
                     "x": ticket_pnl(ask, side == oc), "win": side == oc,
                     "sgn": 1 if side == "Up" else -1, "decided_at": da, "po": po, "lt": lt,
                     "nsr": nsr or "",
-                    # Fill Δ = called-side minus opposite-side taker depth at decision
-                    # (blank = 0, the dash/swingfade convention); None = never measured
                     "fd": (None if ff is None and fo is None
                            else float(ff or 0.0) - float(fo or 0.0))})
     return out
